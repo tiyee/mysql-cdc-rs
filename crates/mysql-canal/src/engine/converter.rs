@@ -127,7 +127,13 @@ impl EventConverter {
                     .rows_event(rows, emit)?;
                 Ok(EventAction::Ignore)
             }
-            ParsedEvent::Control(action) => Ok(action),
+            ParsedEvent::Control(action) => {
+                // A missing statement-end flag must not leak a mapping or exclusion.
+                if !matches!(action, EventAction::Ignore) {
+                    self.clear_table_maps();
+                }
+                Ok(action)
+            }
         }
     }
 }

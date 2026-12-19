@@ -40,6 +40,7 @@ fn minimal_update_and_null_are_sparse() {
 #[test]
 fn not_null_columns_reject_null_in_sparse_insert_and_update_images() {
     let meta = mysql_canal::TableMeta {
+        primary_key_order: vec![],
         schema: "app".into(),
         table: "wide".into(),
         columns: (0..80)
@@ -213,6 +214,7 @@ fn insert_delete_v1_v2() {
 #[test]
 fn sparse_insert_after_column_64_uses_present_columns_and_compact_null_bits() {
     let meta = mysql_canal::TableMeta {
+        primary_key_order: vec![],
         schema: "app".into(),
         table: "wide".into(),
         columns: (0..80)
@@ -279,6 +281,7 @@ fn every_signed_and_unsigned_integer_width() {
                 col.column_type.push_str(" unsigned");
             }
             let meta = mysql_canal::TableMeta {
+                primary_key_order: vec![],
                 schema: "app".into(),
                 table: "keys".into(),
                 columns: vec![col],
@@ -359,6 +362,7 @@ fn decimal_key_is_exact() {
     col.numeric_precision = Some(10);
     col.numeric_scale = Some(2);
     let meta = mysql_canal::TableMeta {
+        primary_key_order: vec![],
         schema: "app".into(),
         table: "money".into(),
         columns: vec![col],
@@ -391,6 +395,7 @@ fn more_than_64_columns_and_pk_after_nulls() {
         .map(|i| column(&format!("c{i}"), "int", i == 299))
         .collect();
     let meta = mysql_canal::TableMeta {
+        primary_key_order: vec![],
         schema: "app".into(),
         table: "wide".into(),
         columns,
@@ -461,6 +466,7 @@ fn mixed_fields_before_key_preserve_wire_values() {
     types.push(8);
     values.extend(i64::MIN.to_le_bytes());
     let meta = mysql_canal::TableMeta {
+        primary_key_order: vec![],
         schema: "app".into(),
         table: "mixed".into(),
         columns: cols,
@@ -541,7 +547,9 @@ fn missing_null_pk_and_full_images_fail() {
     assert!(Decoder::<mysql_canal::Minimal>::new(vec![]).is_err());
     let mut composite = basic();
     composite.columns[2].primary_key = true;
-    assert!(Decoder::<mysql_canal::Minimal>::new(vec![composite]).is_err());
+    assert!(
+        matches!(Decoder::<mysql_canal::Minimal>::new(vec![composite]), Err(Error::Schema(s)) if s.contains("nullable primary-key column"))
+    );
     let mut decoder = Decoder::<mysql_canal::Minimal>::new(vec![basic()]).unwrap();
     decode_table(
         &mut decoder,
@@ -637,6 +645,7 @@ fn char_latin1_ascii_and_two_byte_string_prefix() {
         key.charset = Some(charset.into());
         key.octet_length = Some(300);
         let meta = mysql_canal::TableMeta {
+            primary_key_order: vec![],
             schema: "app".into(),
             table: "keys".into(),
             columns: vec![key],
@@ -680,6 +689,7 @@ fn decimal_groups_fractional_only_large_values_and_invalid_groups() {
         key.numeric_precision = Some((int.len() + frac.len()) as u32);
         key.numeric_scale = Some(frac.len() as u32);
         let meta = mysql_canal::TableMeta {
+            primary_key_order: vec![],
             schema: "app".into(),
             table: "keys".into(),
             columns: vec![key],
@@ -942,6 +952,7 @@ fn full_images_validate_null_constraints_in_both_images_and_truncated_values() {
 #[test]
 fn full_wide_images_keep_late_primary_keys_and_null_bitmap_ordinals() {
     let meta = mysql_canal::TableMeta {
+        primary_key_order: vec![],
         schema: "app".into(),
         table: "wide".into(),
         columns: (0..80)
@@ -990,7 +1001,7 @@ fn statically_selected_decoders_validate_mode_before_emitting() {
     let mut emitted = Vec::new();
     assert!(
         matches!(decode_rows(&mut full, UPDATE_ROWS_EVENT, &sparse, |_| panic!("invalid FULL cannot emit")),
-        Err(Error::Unsupported(message)) if message == "expected FULL row images containing every column")
+        Err(Error::Unsupported(message)) if message == "expected FULL row images for app.users Update: before 1/3 columns (missing name, age); after 1/3 columns (missing id, name)")
     );
     decode_rows(&mut minimal, UPDATE_ROWS_EVENT, &sparse, |change| {
         emitted.push(change.into_owned());
@@ -1133,6 +1144,7 @@ fn field_json_preserves_exact_numbers_text_binary_and_encoded_values() {
     let mut bits = column("bits", "bit", false);
     bits.numeric_precision = Some(9);
     let meta = mysql_canal::TableMeta {
+        primary_key_order: vec![],
         schema: "app".into(),
         table: "values".into(),
         columns: vec![
@@ -1222,6 +1234,7 @@ fn malformed_non_key_decimal_is_rejected_before_delivery() {
     amount.numeric_precision = Some(10);
     amount.numeric_scale = Some(2);
     let meta = mysql_canal::TableMeta {
+        primary_key_order: vec![],
         schema: "app".into(),
         table: "money".into(),
         columns: vec![column("id", "int", true), amount],
@@ -1377,4 +1390,196 @@ fn character_keys_validate_logged_collations_before_reading_rows() {
     )
     .unwrap();
     assert_eq!(keys, [mysql_canal::PrimaryKey::Text("é".into())]);
+}
+
+#[test]
+fn composite_updates_borrow_utf8_and_overlay_only_logged_key_parts() {
+    use mysql_canal::{KeyValue, Minimal};
+    use serde_json::json;
+    let meta = composite();
+    let mut decoder = Decoder::<Minimal>::new(vec![meta.clone()]).unwrap();
+    decode_table(&mut decoder, &table_map(1, &meta, &[3, 15, 3], &[100, 0])).unwrap();
+    let mut payload = Vec::new();
+    for id in [1i32, 2] {
+        payload.push(0);
+        payload.extend(id.to_le_bytes());
+        payload.extend([3, b'o', b'l', b'd', 0, 3]);
+        payload.extend(if id == 1 {
+            "新".as_bytes()
+        } else {
+            b"old".as_slice()
+        });
+    }
+    let data = rows(1, UPDATE_ROWS_EVENT, 3, &[3], &[2], &payload);
+    let mut output = vec![];
+    decode_rows(&mut decoder, UPDATE_ROWS_EVENT, &data, |change| {
+        let PrimaryKey::Composite(parts) = &change.pk else {
+            panic!()
+        };
+        assert!(matches!(parts[0].value, KeyValue::Text(Cow::Borrowed(_))));
+        let borrowed = serde_json::to_value(&change).unwrap();
+        let owned = change.into_owned();
+        assert_eq!(serde_json::to_value(&owned).unwrap(), borrowed);
+        output.push(owned);
+        Ok(())
+    })
+    .unwrap();
+    assert_eq!(output.len(), 2);
+    for (i, change) in output.iter().enumerate() {
+        let id = i as i32 + 1;
+        let new = if i == 0 { "新" } else { "old" };
+        let mut expected = with_fields(
+            json!({"schema":"app","table":"users","operation":"update",
+            "pk":composite_pk(new,id),"changed":["name"]}),
+            &meta,
+            Some(&[(0, json!(id)), (1, json!("old"))]),
+            Some(&[(1, json!(new))]),
+        );
+        if i == 0 {
+            expected["previous_pk"] = composite_pk("old", id);
+        }
+        assert_eq!(serde_json::to_value(change).unwrap(), expected);
+    }
+    let (PrimaryKey::Composite(a), PrimaryKey::Composite(b)) = (&output[0].pk, &output[1].pk)
+    else {
+        panic!()
+    };
+    assert!(Arc::ptr_eq(&a[0].name, &b[0].name));
+    assert!(matches!(a[0].value, KeyValue::Text(Cow::Owned(_))));
+}
+
+#[test]
+fn sparse_composite_insert_preserves_decimal_scale_unsigned_width_and_late_columns() {
+    use serde_json::json;
+    let mut meta = basic();
+    meta.columns[0].data_type = "bigint".into();
+    meta.columns[0].column_type = "bigint unsigned".into();
+    for i in 3..79 {
+        meta.columns.push(column(&format!("c{i}"), "int", false));
+    }
+    let mut decimal = column("amount", "decimal", true);
+    decimal.numeric_precision = Some(10);
+    decimal.numeric_scale = Some(2);
+    meta.columns.push(decimal);
+    meta.primary_key_order = vec![79, 0];
+    let mut types = vec![3; 80];
+    types[0] = 8;
+    types[1] = 15;
+    types[79] = 246;
+    let mut decoder = Decoder::<mysql_canal::Minimal>::new(vec![meta.clone()]).unwrap();
+    decode_table(&mut decoder, &table_map(1, &meta, &types, &[100, 0, 10, 2])).unwrap();
+    let mut bits = [0; 10];
+    bits[0] = 3;
+    bits[9] = 128;
+    let mut data = vec![2];
+    data.extend(u64::MAX.to_le_bytes());
+    data.extend([0x7f, 0x43, 0x9e, 0xb1, 0xa5]);
+    let event = rows(1, WRITE_ROWS_EVENT, 80, &bits, &[], &data);
+    let mut seen = 0;
+    decode_rows(&mut decoder,WRITE_ROWS_EVENT,&event,|change|{
+        assert_eq!(serde_json::to_value(change.into_owned()).unwrap(),
+            with_fields(json!({"schema":"app","table":"users","operation":"insert","changed":["id","name","amount"],
+                "pk":{"type":"composite","value":[
+                    {"name":"amount","type":"decimal","value":"-12345678.90"},
+                    {"name":"id","type":"unsigned","value":u64::MAX}]}}),&meta,None,
+                Some(&[(0,json!(u64::MAX)),(1,json!(null)),(79,json!("-12345678.90"))])));
+        seen+=1;
+        Ok(())
+    }).unwrap();
+    assert_eq!(seen, 1);
+    data[0] = 6;
+    assert!(matches!(
+        decode_rows(
+            &mut decoder,
+            WRITE_ROWS_EVENT,
+            &rows(1, WRITE_ROWS_EVENT, 80, &bits, &[], &data),
+            |_| panic!()
+        ),
+        Err(Error::MissingPrimaryKey)
+    ));
+}
+
+#[test]
+fn composite_key_members_order_and_required_values_are_checked() {
+    use mysql_common::binlog::consts::OptionalMetadataFieldType as Tag;
+    let meta = composite();
+    let mut decoder = Decoder::<mysql_canal::Minimal>::new(vec![meta.clone()]).unwrap();
+    for (tag, ordered, reversed) in [
+        (Tag::SIMPLE_PRIMARY_KEY, vec![1, 0], vec![0, 1]),
+        (
+            Tag::PRIMARY_KEY_WITH_PREFIX,
+            vec![1, 3, 0, 0],
+            vec![0, 0, 1, 3],
+        ),
+    ] {
+        let mut map = table_map(1, &meta, &[3, 15, 3], &[100, 0]);
+        map.extend([tag as u8, ordered.len() as u8]);
+        let len = map.len();
+        map.extend(reversed);
+        assert!(
+            matches!(decode_table(&mut decoder,&map),Err(Error::Schema(s)) if s.contains("primary-key order"))
+        );
+        map.truncate(len);
+        map.extend(ordered);
+        decode_table(&mut decoder, &map).unwrap();
+    }
+    let mut decode = |kind, first, second, data: &[u8]| {
+        decode_rows(
+            &mut decoder,
+            kind,
+            &rows(1, kind, 3, &[first], &[second], data),
+            |_| panic!("unexpected delivery"),
+        )
+    };
+    assert!(matches!(
+        decode(WRITE_ROWS_EVENT, 1, 0, &[0, 1, 0, 0, 0]),
+        Err(Error::MissingPrimaryKey)
+    ));
+    assert!(matches!(
+        decode(DELETE_ROWS_EVENT, 5, 0, &[0]),
+        Err(Error::Unsupported(_))
+    ));
+    assert!(matches!(
+        decode(UPDATE_ROWS_EVENT, 1, 2, &[0]),
+        Err(Error::Unsupported(_))
+    ));
+    assert!(matches!(
+        decode(UPDATE_ROWS_EVENT, 3, 2, &[0, 1, 0, 0, 0, 1, b'a', 1]),
+        Err(Error::MissingPrimaryKey)
+    ));
+    assert!(matches!(
+        decode(DELETE_ROWS_EVENT, 3, 0, &[0, 1, 0, 0, 0, 3, b'a']),
+        Err(Error::Truncated { .. })
+    ));
+}
+
+#[test]
+fn blob_and_text_sql_subtypes_require_matching_wire_prefixes() {
+    for (index, family) in [
+        ["tinyblob", "tinytext"],
+        ["blob", "text"],
+        ["mediumblob", "mediumtext"],
+        ["longblob", "longtext"],
+    ]
+    .iter()
+    .enumerate()
+    {
+        for &sql in family {
+            let mut meta = basic();
+            meta.columns[1] = column("payload", sql, false);
+            let mut decoder = Decoder::<mysql_canal::Minimal>::new(vec![meta.clone()]).unwrap();
+            for width in 1..=4 {
+                let result =
+                    decode_table(&mut decoder, &table_map(7, &meta, &[3, 252, 3], &[width]));
+                if usize::from(width) == index + 1 {
+                    result.unwrap();
+                } else {
+                    assert!(
+                        matches!(result, Err(Error::Schema(s)) if s.contains("payload") && s.contains("prefix")),
+                        "{sql}, wire width {width}"
+                    );
+                }
+            }
+        }
+    }
 }

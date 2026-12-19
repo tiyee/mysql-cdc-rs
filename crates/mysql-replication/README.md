@@ -4,13 +4,15 @@ English | [简体中文](README.zh-CN.md)
 
 The bottom library in mysql-cdc: synchronous MySQL binlog subscription, protocol parsing and `BinlogEvent` generation. Raw insert/update/delete images can be decoded on demand; normalized CDC events, transaction delivery and checkpoints belong to `mysql-canal`.
 
+Optional `primary_key::validate_primary_keys` checks each component of single-column and composite keys. Raw reads require no key. `Rows::next_with_projection` can capture multiple values in one pass.
+
 ## Read a local binlog
 
 To integrate from local source, use the dependency below; replace `/path/to/mysql-cdc-rs` with your checkout path.
 
 ```toml
 [dependencies]
-mysql-replication = { version = "2.2.1", path = "/path/to/mysql-cdc-rs/crates/mysql-replication" }
+mysql-replication = { version = "3.0.0", path = "/path/to/mysql-cdc-rs/crates/mysql-replication" }
 ```
 
 ```rust,no_run
@@ -60,6 +62,8 @@ fn main() -> Result<()> {
 ```
 
 Credentials come from `MYSQL_URL`. `row_image` validates the upstream setting without changing MySQL; callers supply the file and position. `next_frame()` returns a validated raw frame, while network `next_view()` borrows the driver body directly.
+
+The heartbeat interval is half the read timeout, capped at 30 seconds. The default read timeout is 90 seconds. On both `ReplicationConnection` and `ReplicationStream<M>`, `from_connection` retains the 30-second heartbeat. For a custom connection, pass its actual socket timeout to `from_connection_with_read_timeout(conn, config, timeout)`. This sets the heartbeat without changing the socket.
 
 ## Fix the mode at construction
 

@@ -3,6 +3,7 @@ pub mod decoder;
 pub use mysql_replication::event_type;
 pub mod events;
 pub mod file;
+mod key;
 pub mod version;
 pub(crate) mod wire;
 

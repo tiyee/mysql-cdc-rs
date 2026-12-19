@@ -25,17 +25,14 @@ fn key(id: i32) -> Value {
 #[ignore = "requires dedicated MySQL; run with --ignored --test-threads=1"]
 fn mysql_primary_key_preflight_stops_fresh_and_resumed_consumption() {
     for (alter, reason) in [
-        (
-            "DROP PRIMARY KEY",
-            "requires exactly one primary-key column; found 0",
-        ),
+        ("DROP PRIMARY KEY", "requires a primary key"),
         (
             "DROP PRIMARY KEY, ADD UNIQUE KEY (id)",
-            "requires exactly one primary-key column; found 0",
+            "requires a primary key",
         ),
         (
-            "DROP PRIMARY KEY, MODIFY note VARCHAR(80) NOT NULL, ADD PRIMARY KEY (id,note)",
-            "requires exactly one primary-key column; found 2",
+            "DROP PRIMARY KEY, MODIFY note BINARY(4) NOT NULL, ADD PRIMARY KEY (id,note)",
+            "items.note: primary-key type binary",
         ),
         ("MODIFY id BINARY(4) NOT NULL", "primary-key type binary"),
         ("MODIFY id DOUBLE NOT NULL", "primary-key type double"),
@@ -957,4 +954,173 @@ fn mysql_tracked_ddl_uses_positioned_schema_after_restart() {
     );
     assert_eq!(last["fields"]["after"][2]["value"], 8);
     assert!(fixture.saved().position > latest.position);
+}
+
+#[test]
+#[ignore = "requires dedicated MySQL; run with --ignored --test-threads=1"]
+fn mysql_composite_keys_keep_declaration_order_and_full_prefix_values_on_resume() {
+    let mut fixture = Fixture::new(&[
+        (
+            "orders",
+            "code VARCHAR(16) NOT NULL, note INT, tenant BIGINT UNSIGNED NOT NULL, PRIMARY KEY(tenant,code(3))",
+        ),
+        (
+            "prefixes",
+            "code VARCHAR(16) NOT NULL, PRIMARY KEY(code(3))",
+        ),
+    ]);
+    assert_eq!(fixture.initial.tables[0].primary_key_order, [2, 0]);
+    let pk = |tenant: u64, code: &str| {
+        json!({"type":"composite","value":[
+            {"name":"tenant","type":"unsigned","value":tenant},
+            {"name":"code","type":"text","value":code}
+        ]})
+    };
+    let row = |tenant: u64, code: &str, note: Option<i32>| json!({"code":code,"note":note,"tenant":tenant});
+    let mut inserted = Vec::new();
+    for tenant in [100, 200] {
+        fixture.sql(&format!("INSERT INTO orders VALUES ('ABC1',42,{tenant})"));
+        inserted.push(expected(
+            &fixture,
+            "orders",
+            "insert",
+            pk(tenant, "ABC1"),
+            &["code", "note", "tenant"],
+            None,
+            Some(row(tenant, "ABC1", Some(42))),
+        ));
+    }
+    let (changes, saved) = fixture.collect(&fixture.initial);
+    assert_eq!(changes, inserted);
+    assert_eq!(saved.tables, fixture.initial.tables);
+
+    fixture.sql("UPDATE orders SET code='ABC2' WHERE tenant=100 AND code='ABC1'");
+    fixture.sql("UPDATE orders SET note=NULL WHERE tenant=100 AND code='ABC2'");
+    fixture.sql("UPDATE orders SET code='XYZ3', tenant=300 WHERE tenant=100");
+    fixture.sql("DELETE FROM orders WHERE tenant=300");
+    fixture.sql("INSERT INTO prefixes VALUES ('ABC1')");
+    fixture.sql("UPDATE prefixes SET code='ABC2' WHERE code='ABC1'");
+    let mut suffix = expected(
+        &fixture,
+        "orders",
+        "update",
+        pk(100, "ABC2"),
+        &["code"],
+        Some(row(100, "ABC1", Some(42))),
+        Some(row(100, "ABC2", Some(42))),
+    );
+    suffix["previous_pk"] = pk(100, "ABC1");
+    let mut both = expected(
+        &fixture,
+        "orders",
+        "update",
+        pk(300, "XYZ3"),
+        &["code", "tenant"],
+        Some(row(100, "ABC2", None)),
+        Some(row(300, "XYZ3", None)),
+    );
+    both["previous_pk"] = pk(100, "ABC2");
+    let text = |code: &str| json!({"type":"text","value":code});
+    let mut single = expected(
+        &fixture,
+        "prefixes",
+        "update",
+        text("ABC2"),
+        &["code"],
+        Some(json!({"code":"ABC1"})),
+        Some(json!({"code":"ABC2"})),
+    );
+    single["previous_pk"] = text("ABC1");
+    let (changes, end) = fixture.collect(&saved);
+    assert_eq!(
+        changes,
+        [
+            suffix,
+            expected(
+                &fixture,
+                "orders",
+                "update",
+                pk(100, "ABC2"),
+                &["note"],
+                Some(row(100, "ABC2", Some(42))),
+                Some(row(100, "ABC2", None))
+            ),
+            both,
+            expected(
+                &fixture,
+                "orders",
+                "delete",
+                pk(300, "XYZ3"),
+                &[],
+                Some(row(300, "XYZ3", None)),
+                None
+            ),
+            expected(
+                &fixture,
+                "prefixes",
+                "insert",
+                text("ABC1"),
+                &["code"],
+                None,
+                Some(json!({"code":"ABC1"}))
+            ),
+            single,
+        ]
+    );
+    assert!(end.position > saved.position);
+    assert!(fixture.collect(&end).0.is_empty());
+}
+
+#[test]
+#[ignore = "requires dedicated MySQL; run with --ignored --test-threads=1"]
+fn mysql_changing_to_a_composite_key_stops_at_ddl() {
+    let mut fixture = Fixture::new(ITEMS);
+    let statement = "ALTER TABLE items DROP PRIMARY KEY, MODIFY note VARCHAR(80) NOT NULL, ADD PRIMARY KEY (note,id)";
+    fixture.sql(statement);
+    fixture.sql("INSERT INTO items VALUES (7,'new')");
+    let output = CapturedOutput::default();
+    let result = fixture.consume(&fixture.initial, &JsonLinesSink::new(output.clone()));
+    assert!(
+        matches!(result, Err(Error::Statement(ref sql)) if sql == statement),
+        "{result:?}"
+    );
+    assert!(output.is_empty());
+    assert_eq!(fixture.saved(), fixture.initial);
+}
+
+#[test]
+#[ignore = "requires dedicated MySQL; run with --ignored --test-threads=1"]
+fn mysql_all_blob_and_text_prefixes_preserve_null_empty_and_nonempty_values() {
+    let mut fixture = Fixture::new(&[(
+        "payloads",
+        "id INT PRIMARY KEY, b1 TINYBLOB, b2 BLOB, b3 MEDIUMBLOB, b4 LONGBLOB, t1 TINYTEXT, t2 TEXT, t3 MEDIUMTEXT, t4 LONGTEXT",
+    )]);
+    let names = ["id", "b1", "b2", "b3", "b4", "t1", "t2", "t3", "t4"];
+    let mut changes = Vec::new();
+    for (id, binary, text, bytes, string) in [
+        (1, "X'00FF'", "'abc'", json!([0, 255]), json!("abc")),
+        (2, "X''", "''", json!([]), json!("")),
+        (3, "NULL", "NULL", Value::Null, Value::Null),
+    ] {
+        fixture.sql(&format!("INSERT INTO payloads VALUES ({id},{binary},{binary},{binary},{binary},{text},{text},{text},{text})"));
+        let mut row = json!({"id":id});
+        for name in &names[1..5] {
+            row[*name] = bytes.clone();
+        }
+        for name in &names[5..] {
+            row[*name] = string.clone();
+        }
+        changes.push(expected(
+            &fixture,
+            "payloads",
+            "insert",
+            key(id),
+            &names,
+            None,
+            Some(row),
+        ));
+    }
+    let (actual, saved) = fixture.collect(&fixture.initial);
+    assert_eq!(actual, changes);
+    assert!(saved.position > fixture.initial.position);
 }

@@ -13,6 +13,16 @@ use mysql_common::binlog::{
 };
 use std::{path::PathBuf, time::Duration};
 
+pub(crate) const DEFAULT_READ_TIMEOUT: Duration = Duration::from_secs(90);
+
+fn heartbeat_nanos(read_timeout: Duration) -> Result<u64> {
+    let nanos = (read_timeout.min(Duration::from_secs(60)) / 2).as_nanos();
+    if nanos == 0 {
+        return Err(invalid("read timeout too short for a nonzero heartbeat"));
+    }
+    Ok(nanos as u64)
+}
+
 #[derive(Debug, Clone)]
 pub struct ConnectionConfig {
     pub url_env: String,
@@ -26,7 +36,7 @@ impl ConnectionConfig {
             url_env: url_env.into(),
             tls_ca: None,
             connect_timeout: Duration::from_secs(10),
-            read_timeout: Duration::from_secs(90),
+            read_timeout: DEFAULT_READ_TIMEOUT,
         }
     }
 }
@@ -108,9 +118,25 @@ pub struct ReplicationConnection {
 impl ReplicationConnection {
     pub fn connect(connection: &ConnectionConfig, replication: ReplicationConfig) -> Result<Self> {
         replication.validate()?;
-        Self::from_connection(connect(connection)?, replication)
+        Self::from_connection_with_read_timeout(
+            connect(connection)?,
+            replication,
+            connection.read_timeout,
+        )
     }
-    pub fn from_connection(mut conn: Conn, config: ReplicationConfig) -> Result<Self> {
+    /// Uses a 30-second heartbeat. For custom socket timeouts use
+    /// [Self::from_connection_with_read_timeout].
+    pub fn from_connection(conn: Conn, config: ReplicationConfig) -> Result<Self> {
+        Self::from_connection_with_read_timeout(conn, config, DEFAULT_READ_TIMEOUT)
+    }
+    /// Sets the heartbeat to half the supplied socket read timeout, capped at 30s.
+    /// The caller must have configured this timeout on the connection.
+    pub fn from_connection_with_read_timeout(
+        mut conn: Conn,
+        config: ReplicationConfig,
+        read_timeout: Duration,
+    ) -> Result<Self> {
+        let heartbeat = heartbeat_nanos(read_timeout)?;
         config.validate()?;
         if let Some(image) = config.required_row_image {
             let actual: Option<String> = conn.query_first("SELECT @@global.binlog_row_image")?;
@@ -124,7 +150,7 @@ impl ReplicationConnection {
                 )));
             }
         }
-        conn.query_drop("SET @master_heartbeat_period=30000000000")?;
+        conn.query_drop(format!("SET @master_heartbeat_period={heartbeat}"))?;
         let request = BinlogRequest::new(config.server_id)
             .with_filename(config.file.as_bytes())
             .with_pos(config.position)
@@ -174,13 +200,30 @@ pub struct ReplicationStream<M: BinlogMode> {
 impl<M: BinlogMode> ReplicationStream<M> {
     pub fn connect(connection: &ConnectionConfig, config: ReplicationConfig) -> Result<Self> {
         let config = bind_image_mode::<M>(config)?;
-        Self::from_connection(connect(connection)?, config)
+        Self::from_connection_with_read_timeout(
+            connect(connection)?,
+            config,
+            connection.read_timeout,
+        )
     }
+    /// Uses a 30-second heartbeat for an existing connection.
     pub fn from_connection(conn: Conn, config: ReplicationConfig) -> Result<Self> {
+        Self::from_connection_with_read_timeout(conn, config, DEFAULT_READ_TIMEOUT)
+    }
+    /// Uses the supplied socket timeout for heartbeat negotiation without changing the socket.
+    pub fn from_connection_with_read_timeout(
+        conn: Conn,
+        config: ReplicationConfig,
+        read_timeout: Duration,
+    ) -> Result<Self> {
         let config = bind_image_mode::<M>(config)?;
         let parser = BinlogParser::new(config.parser);
         Ok(Self {
-            connection: ReplicationConnection::from_connection(conn, config)?,
+            connection: ReplicationConnection::from_connection_with_read_timeout(
+                conn,
+                config,
+                read_timeout,
+            )?,
             parser,
         })
     }
@@ -319,6 +362,28 @@ fn retain_driver_bytes(event: &DriverEvent, buffer: &mut Vec<u8>) -> Result<()> 
 mod tests {
     use super::*;
     use mysql_common::binlog::{consts::BinlogVersion, events::FormatDescriptionEvent};
+    #[test]
+    fn heartbeat_fits_the_read_timeout_and_caps_before_conversion() {
+        for (secs, ms) in [
+            (1, 500),
+            (2, 1000),
+            (30, 15000),
+            (60, 30000),
+            (90, 30000),
+            (u64::MAX, 30000),
+        ] {
+            assert_eq!(
+                heartbeat_nanos(Duration::from_secs(secs)).unwrap(),
+                ms * 1_000_000
+            );
+        }
+        for nanos in [0, 1] {
+            assert!(matches!(
+                heartbeat_nanos(Duration::from_nanos(nanos)),
+                Err(Error::Invalid(_))
+            ));
+        }
+    }
     #[test]
     fn oversized_positions_fail_before_opening_a_connection() {
         let config = ReplicationConfig::new(1, "binlog.000001", (1u64 << 32) + 4);

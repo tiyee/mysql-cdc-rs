@@ -14,6 +14,60 @@ pub enum PrimaryKey<'a> {
     Text(Cow<'a, str>),
     /// JSON string, never a floating point number.
     Decimal(String),
+    /// Scalar parts in PRIMARY KEY declaration order.
+    Composite(Vec<KeyPart<'a>>),
+}
+
+/// A named component of a composite key. The historical name is shared by rows.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct KeyPart<'a> {
+    pub name: Arc<str>,
+    #[serde(flatten)]
+    pub value: KeyValue<'a>,
+}
+
+/// A single, non-null component; nested composite keys are not representable.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[serde(tag = "type", content = "value", rename_all = "snake_case")]
+pub enum KeyValue<'a> {
+    Signed(i64),
+    Unsigned(u64),
+    Text(Cow<'a, str>),
+    Decimal(String),
+}
+
+impl<'a> From<KeyValue<'a>> for PrimaryKey<'a> {
+    fn from(value: KeyValue<'a>) -> Self {
+        match value {
+            KeyValue::Signed(v) => Self::Signed(v),
+            KeyValue::Unsigned(v) => Self::Unsigned(v),
+            KeyValue::Text(v) => Self::Text(v),
+            KeyValue::Decimal(v) => Self::Decimal(v),
+        }
+    }
+}
+
+impl KeyPart<'_> {
+    fn into_owned(self) -> KeyPart<'static> {
+        let value = match self.value {
+            KeyValue::Signed(v) => KeyValue::Signed(v),
+            KeyValue::Unsigned(v) => KeyValue::Unsigned(v),
+            KeyValue::Text(v) => KeyValue::Text(Cow::Owned(v.into_owned())),
+            KeyValue::Decimal(v) => KeyValue::Decimal(v),
+        };
+        KeyPart {
+            name: self.name,
+            value,
+        }
+    }
+
+    fn heap_bytes(&self) -> usize {
+        match &self.value {
+            KeyValue::Text(Cow::Borrowed(v)) => v.len(),
+            KeyValue::Text(Cow::Owned(v)) | KeyValue::Decimal(v) => v.capacity(),
+            _ => 0,
+        }
+    }
 }
 
 impl PrimaryKey<'_> {
@@ -23,12 +77,19 @@ impl PrimaryKey<'_> {
             Self::Unsigned(v) => PrimaryKey::Unsigned(v),
             Self::Text(v) => PrimaryKey::Text(Cow::Owned(v.into_owned())),
             Self::Decimal(v) => PrimaryKey::Decimal(v),
+            Self::Composite(parts) => {
+                PrimaryKey::Composite(parts.into_iter().map(KeyPart::into_owned).collect())
+            }
         }
     }
     pub(crate) fn heap_bytes(&self) -> usize {
         match self {
             Self::Text(v) => v.len(),
             Self::Decimal(v) => v.len(),
+            Self::Composite(parts) => {
+                parts.capacity() * std::mem::size_of::<KeyPart<'_>>()
+                    + parts.iter().map(KeyPart::heap_bytes).sum::<usize>()
+            }
             _ => 0,
         }
     }
@@ -42,7 +103,7 @@ pub enum Operation {
     Delete,
 }
 
-/// Borrowed callback view with lazy field images; no per-row value vector.
+/// Borrowed callback view with lazy field images. Only key values are materialized.
 #[derive(Debug)]
 pub struct Change<'a> {
     pub table: &'a Arc<TableMeta>,

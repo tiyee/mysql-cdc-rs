@@ -27,16 +27,40 @@ impl ColumnMeta {
     }
 }
 
+/// Historical table definition with an explicit key order for composite keys.
+///
+/// For columns `(order_id, note, tenant_id)` and `PRIMARY KEY (tenant_id, order_id)`,
+/// mark both key columns as non-null primary-key members in the source metadata.
+///
+/// ```
+/// use mysql_canal::{ColumnMeta, Result, TableMeta};
+///
+/// fn orders(columns: Vec<ColumnMeta>) -> Result<TableMeta> {
+///     let table = TableMeta {
+///         schema: "app".into(),
+///         table: "orders".into(),
+///         columns,
+///         primary_key_order: vec![2, 0],
+///     };
+///     table.validate()?;
+///     Ok(table)
+/// }
+/// ```
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct TableMeta {
     pub schema: String,
     pub table: String,
     pub columns: Vec<ColumnMeta>,
+    /// Absolute zero-based column indices in PRIMARY KEY declaration order.
+    /// Only a single-column key can omit its order (including v1 snapshots).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub primary_key_order: Vec<u16>,
 }
 
 impl TableMeta {
-    pub fn validate(&self) -> Result<usize> {
+    /// Checks all key columns and returns their indices in declaration order.
+    pub fn validate(&self) -> Result<Vec<u16>> {
         if self.schema.is_empty()
             || self.table.is_empty()
             || self.columns.is_empty()
@@ -61,20 +85,43 @@ impl TableMeta {
                 )));
             }
         }
-        let keys: Vec<_> = self
+        let mut members = HashSet::new();
+        for (i, column) in self
             .columns
             .iter()
             .enumerate()
             .filter(|(_, c)| c.primary_key)
-            .collect();
-        if keys.len() != 1 || keys[0].1.nullable {
+        {
+            if column.nullable {
+                return Err(Error::Schema(format!(
+                    "{}.{}.{}: nullable primary-key column",
+                    self.schema, self.table, column.name
+                )));
+            }
+            key_decoder(column)?;
+            members.insert(i as u16);
+        }
+        if members.is_empty() {
             return Err(Error::Schema(format!(
-                "{}.{} needs exactly one NOT NULL primary-key column",
+                "{}.{} requires a primary key",
                 self.schema, self.table
             )));
         }
-        key_decoder(keys[0].1)?;
-        Ok(keys[0].0)
+        if members.len() == 1 && self.primary_key_order.is_empty() {
+            return Ok(members.into_iter().collect());
+        }
+        if members.len() != self.primary_key_order.len()
+            || self
+                .primary_key_order
+                .iter()
+                .any(|index| !members.remove(index))
+        {
+            return Err(Error::Schema(format!(
+                "{}.{} missing or invalid primary-key order",
+                self.schema, self.table
+            )));
+        }
+        Ok(self.primary_key_order.clone())
     }
 }
 
@@ -82,19 +129,19 @@ pub(crate) enum KeyDecoder {
     Signed,
     Unsigned,
     Decimal,
-    Text(for<'a> fn(&'a [u8], &ColumnMeta) -> Result<crate::PrimaryKey<'a>>),
+    Text(for<'a> fn(&'a [u8], &ColumnMeta) -> Result<crate::KeyValue<'a>>),
 }
 impl KeyDecoder {
     pub fn decode<'a>(
         &self,
         value: crate::RowValue<'a>,
         col: &ColumnMeta,
-    ) -> Result<crate::PrimaryKey<'a>> {
-        use crate::{PrimaryKey, RowValue};
+    ) -> Result<crate::KeyValue<'a>> {
+        use crate::{KeyValue, RowValue};
         Ok(match (self, value) {
-            (Self::Signed, RowValue::Integer(n)) => PrimaryKey::Signed(n.signed()),
-            (Self::Unsigned, RowValue::Integer(n)) => PrimaryKey::Unsigned(n.unsigned()),
-            (Self::Decimal, RowValue::Decimal(n)) => PrimaryKey::Decimal(n.to_string()),
+            (Self::Signed, RowValue::Integer(n)) => KeyValue::Signed(n.signed()),
+            (Self::Unsigned, RowValue::Integer(n)) => KeyValue::Unsigned(n.unsigned()),
+            (Self::Decimal, RowValue::Decimal(n)) => KeyValue::Decimal(n.to_string()),
             (Self::Text(decode), RowValue::Bytes(bytes)) => return decode(bytes, col),
             (_, RowValue::Null) => return Err(Error::MissingPrimaryKey),
             _ => return Err(Error::Schema("logged primary-key type differs".into())),
@@ -131,7 +178,7 @@ pub(crate) fn key_decoder(col: &ColumnMeta) -> Result<KeyDecoder> {
     })
 }
 
-fn text<'a>(data: &'a [u8], col: &ColumnMeta) -> Result<crate::PrimaryKey<'a>> {
+fn text<'a>(data: &'a [u8], col: &ColumnMeta) -> Result<crate::KeyValue<'a>> {
     let value = std::str::from_utf8(data)?;
     // SQL CHAR retrieval removes trailing space padding.
     let value = if col.data_type == "char" {
@@ -139,19 +186,19 @@ fn text<'a>(data: &'a [u8], col: &ColumnMeta) -> Result<crate::PrimaryKey<'a>> {
     } else {
         value
     };
-    Ok(crate::PrimaryKey::Text(value.into()))
+    Ok(crate::KeyValue::Text(value.into()))
 }
-fn ascii<'a>(data: &'a [u8], col: &ColumnMeta) -> Result<crate::PrimaryKey<'a>> {
+fn ascii<'a>(data: &'a [u8], col: &ColumnMeta) -> Result<crate::KeyValue<'a>> {
     if !data.is_ascii() {
         return Err(crate::error::invalid("non-ASCII primary key"));
     }
     text(data, col)
 }
-fn latin1<'a>(data: &'a [u8], col: &ColumnMeta) -> Result<crate::PrimaryKey<'a>> {
+fn latin1<'a>(data: &'a [u8], col: &ColumnMeta) -> Result<crate::KeyValue<'a>> {
     let value = encoding_rs::WINDOWS_1252
         .decode_without_bom_handling_and_without_replacement(data)
         .ok_or_else(|| crate::error::invalid("invalid latin1 primary key"))?;
-    Ok(crate::PrimaryKey::Text(if col.data_type == "char" {
+    Ok(crate::KeyValue::Text(if col.data_type == "char" {
         value.trim_end_matches(' ').to_owned().into()
     } else {
         value

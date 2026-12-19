@@ -8,6 +8,8 @@ fn main() -> Result<(), RunError> {
         return Ok(());
     };
     let mut canal = Canal::new(AppConfig::read(Path::new(&path))?)?;
+    // For continuous consumption, opt in per source with canal.set_reconnect_attempts("east", 3)?.
+    // A failure after delivery can replay this transaction. Make side effects idempotent.
     canal.add_handle(|event: CommittedTransaction<'_>| {
         for change in event.changes {
             println!(

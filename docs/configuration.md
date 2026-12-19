@@ -100,7 +100,15 @@ export MYSQL_EAST_URL='mysql://cdc:password@127.0.0.1:3306'
 ./target/release/pikachu-cdc run cdc.toml > changes.jsonl
 ```
 
-`check` validates connections, server settings and selected primary keys without consuming changes. `run` creates a starting checkpoint if needed and consumes continuously. Changes use stdout; diagnostics use stderr.
+A heartbeat uses half the read timeout, capped at 30 seconds. A 2-second read timeout requests a 1-second heartbeat.
+
+`state_file` may be a symlink to an existing file. Startup checks for duplicate targets and locks each resolved path. Reconnects use the same path until restart. Dangling links and cycles fail. A new file needs an existing parent directory. `State::save` validates existing checkpoints and preserves corrupt bytes. Back up a damaged file and restore a valid snapshot matching the source and position.
+
+Handlers run before the checkpoint is saved. If directory sync fails, replacement may already have happened. Reload from disk before resuming and make handlers idempotent to tolerate replay.
+
+`check` validates connections, server settings, the InnoDB engine, complete table schemas and primary keys. `run --once` checks the transaction boundary at the end of the available stream and cannot be combined with `--reconnect-attempts`.
+
+`check` consumes no changes. `run` creates a starting checkpoint if needed and consumes continuously. Changes use stdout; diagnostics use stderr.
 
 | Task | Command |
 | --- | --- |
@@ -124,6 +132,8 @@ Local replay does not connect to MySQL or change progress. Supply a matching che
 The filename must match the checkpoint, and the file must retain its initial format description. Truncation or incomplete transactions fail. Each invocation replays one file for one source.
 
 Add one `[[mysql-canal.sources]]` entry per instance, each with its own name, connection, tables and checkpoint. See the [multi-source example](../crates/pikachu/examples/config/multi-source.toml). Sources recover independently without global ordering or a cross-instance consistent starting snapshot. A source failure stops the run; blocked reads may wait for their timeout.
+
+For continuous operation, use `pikachu-cdc run cdc.toml --reconnect-attempts east=5`. Specify the option once per selected source. After initial connection and checkpoint preparation, transient transport errors during stream startup, reads or reconnection discard pending changes and resume from disk. The delay ceiling doubles from 250 ms up to 30 seconds, with jitter between half and all of each ceiling. Checkpoint progress resets the retry budget. Peers continue during retries. Exhaustion stops the run. Configuration, protocol, handler and checkpoint errors propagate immediately. For continuous MySQL subscriptions, a stream terminator or a disconnect partway through a network packet triggers the same retry policy. With `--once`, a stream terminator ends the read and the processor checks the transaction boundary.
 
 ## Choose and switch modes
 
@@ -149,7 +159,7 @@ Use `pikachu-cdc run cdc.toml --track-ddl east` or `canal.track_ddl("east")?` to
 - `ALTER TABLE [db.]table RENAME COLUMN old TO new`
 - `ALTER TABLE [db.]table ADD [COLUMN] name INT [UNSIGNED] [NULL | NOT NULL]` at the end of the table. `INTEGER` is also accepted.
 
-Unqualified tables use the QUERY event's database. Supported identifiers use ASCII letters, digits, underscores or dollar signs, optionally enclosed in backticks. Other SQL forms, multiple alterations and DDL on other tables stop consumption. The source must supply a single supported primary key as usual.
+Unqualified tables use the QUERY event's database. Supported identifiers use ASCII letters, digits, underscores or dollar signs, optionally enclosed in backticks. Other SQL forms, multiple alterations and DDL on other tables stop consumption. Single-column and composite primary keys are discovered automatically. Changing the key definition via ALTER still stops consumption.
 
 A supported ALTER delivers an empty committed transaction with the new schema. After the handlers acknowledge it, the source atomically saves the new schema, its effective file/position and the resume checkpoint. A versioned checkpoint contains `checkpoint` and `schema_history`. Older consumers require their original checkpoint format. History begins at the checkpoint where tracking was enabled. Tracking keeps complete source schema snapshots for each supported DDL and binlog rotation, so the checkpoint grows with their number.
 

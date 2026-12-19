@@ -216,11 +216,10 @@ impl ImagePlan {
     fn read<'a>(
         self: &Arc<Self>,
         input: &mut Cursor<'a>,
-        selected: Option<u16>,
-    ) -> std::result::Result<(RowImage<'a>, Option<RowValue<'a>>), super::RowReadError> {
+        mut capture: impl FnMut(u16, RowValue<'a>),
+    ) -> std::result::Result<RowImage<'a>, super::RowReadError> {
         let nulls = input.take(self.columns.len().div_ceil(8))?;
         let start = input.remaining();
-        let mut selected_value = None;
         for (i, column) in self.columns.iter().enumerate() {
             let value = if bit(nulls, i) {
                 if !column.nullable {
@@ -230,18 +229,13 @@ impl ImagePlan {
             } else {
                 column.value(input)?
             };
-            if selected.is_some_and(|index| index == self.indices[i]) {
-                selected_value = Some(value);
-            }
+            capture(self.indices[i], value);
         }
-        Ok((
-            RowImage {
-                plan: Arc::clone(self),
-                nulls,
-                data: &start[..start.len() - input.remaining().len()],
-            },
-            selected_value,
-        ))
+        Ok(RowImage {
+            plan: Arc::clone(self),
+            nulls,
+            data: &start[..start.len() - input.remaining().len()],
+        })
     }
 }
 
@@ -380,33 +374,41 @@ pub(crate) struct DecodedRows<'a> {
 }
 
 impl<'a> DecodedRows<'a> {
-    pub(crate) fn read<T>(
+    pub(super) fn invalid_selection(&self, index: u16) -> bool {
+        !self.input.remaining().is_empty() && usize::from(index) >= self.column_count
+    }
+
+    pub(crate) fn read<T, U>(
         &mut self,
-        selected: Option<u16>,
-        map: impl Fn(RowImage<'a>, Option<RowValue<'a>>) -> Result<T>,
-    ) -> Option<std::result::Result<super::RowOperation<T>, super::RowReadError>> {
+        before: T,
+        after: T,
+        capture: impl Fn(&mut T, u16, RowValue<'a>),
+        map: impl Fn(RowImage<'a>, T) -> Result<U>,
+    ) -> Option<std::result::Result<super::RowOperation<U>, super::RowReadError>> {
         if self.input.remaining().is_empty() {
             return None;
         }
         Some((|| {
-            if selected.is_some_and(|i| usize::from(i) >= self.column_count) {
-                return Err(invalid("selected column outside row image").into());
-            }
-            let mut read = |plan: &Arc<ImagePlan>| {
-                let (image, value) = plan.read(&mut self.input, selected)?;
-                map(image, value).map_err(super::RowReadError::from)
+            let mut read = |plan: &Arc<ImagePlan>, mut output: T| {
+                let image = plan.read(&mut self.input, |index, value| {
+                    capture(&mut output, index, value)
+                })?;
+                map(image, output).map_err(super::RowReadError::from)
             };
             use super::RowOperation::*;
             Ok(match &self.plans {
-                Insert { after } => Insert {
-                    after: read(after)?,
+                Insert { after: plan } => Insert {
+                    after: read(plan, after)?,
                 },
-                Update { before, after } => Update {
-                    before: read(before)?,
-                    after: read(after)?,
+                Update {
+                    before: first,
+                    after: second,
+                } => Update {
+                    before: read(first, before)?,
+                    after: read(second, after)?,
                 },
-                Delete { before } => Delete {
-                    before: read(before)?,
+                Delete { before: plan } => Delete {
+                    before: read(plan, before)?,
                 },
             })
         })())

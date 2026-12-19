@@ -395,11 +395,17 @@ fn replay_full_rejects_sparse_insert_delete_and_either_update_image_without_outp
         }
         log.append(kind, &rows(1, kind, 3, &[first], &[second], &data));
         log.append(XID_EVENT, &7u64.to_le_bytes());
+        let (op, side) = match kind {
+            WRITE_ROWS_EVENT_V1 | WRITE_ROWS_EVENT => ("Insert", "after"),
+            DELETE_ROWS_EVENT_V1 | DELETE_ROWS_EVENT => ("Delete", "before"),
+            _ if first == 1 => ("Update", "before"),
+            _ => ("Update", "after"),
+        };
         let mut output = Vec::new();
         assert!(matches!(
             log.replay(1024 * 1024, &JsonLinesSink::new(&mut output)),
             Err(Error::Unsupported(message))
-                if message == "expected FULL row images containing every column"
+                if message == format!("expected FULL row images for app.users {op}: {side} 1/3 columns (missing name, age)")
         ));
         assert!(output.is_empty(), "event {kind}, bitmaps {first}/{second}");
     }
@@ -524,5 +530,108 @@ fn ddl_history_selects_the_column_at_each_position_online_and_in_replay() {
             assert_eq!(actual, expected[i..]);
         }
         assert_eq!(durable, fs::read(&cp).unwrap());
+    }
+}
+
+#[test]
+fn replay_composite_update_keeps_old_key_and_accounts_for_both_keys() {
+    use serde_json::json;
+    for mode in [RowImageMode::Minimal, RowImageMode::Full] {
+        let mut log = Log::new(mode);
+        let meta = composite();
+        log.snapshot.tables[0] = meta.clone();
+        log.append(QUERY_EVENT, &query("BEGIN"));
+        log.append(
+            TABLE_MAP_EVENT,
+            &table_map(7, &meta, &[3, 15, 3], &[100, 0]),
+        );
+        let mut before = vec![(0, json!(-1)), (1, json!("old"))];
+        let mut after = vec![(1, json!("new"))];
+        let (first, second, values, changed) = match mode {
+            RowImageMode::Minimal => (
+                3,
+                2,
+                vec![
+                    0, 255, 255, 255, 255, 3, b'o', b'l', b'd', 0, 3, b'n', b'e', b'w',
+                ],
+                json!(["name"]),
+            ),
+            RowImageMode::Full => {
+                before.push((2, json!(20)));
+                after = vec![(0, json!(-1)), (1, json!("new")), (2, json!(20))];
+                let mut data = full_image(-1, Some("old"), 20);
+                data.extend(full_image(-1, Some("new"), 20));
+                (7, 7, data, json!(["id", "name", "age"]))
+            }
+        };
+        log.append(
+            UPDATE_ROWS_EVENT,
+            &rows(7, UPDATE_ROWS_EVENT, 3, &[first], &[second], &values),
+        );
+        log.append(XID_EVENT, &1u64.to_le_bytes());
+        let expected = with_fields(
+            json!({"source":"test","schema":"app","table":"users","operation":"update",
+            "pk":composite_pk("new",-1),"previous_pk":composite_pk("old",-1),"changed":changed}),
+            &meta,
+            Some(&before),
+            Some(&after),
+        );
+        let mut low = 0;
+        let mut high = 4096;
+        while high - low > 1 {
+            let limit = (high + low) / 2;
+            match log.replay(limit, &JsonLinesSink::new(std::io::sink())) {
+                Err(Error::TransactionLimit(n)) if n == limit => low = limit,
+                Ok(()) => high = limit,
+                other => panic!("{other:?}"),
+            }
+        }
+        assert!(
+            high >= std::mem::size_of::<OwnedChange>()
+                + 4 * std::mem::size_of::<mysql_canal::KeyPart<'_>>()
+                + 6
+        );
+        let mut out = vec![];
+        assert!(
+            matches!(log.replay(low,&JsonLinesSink::new(&mut out)),Err(Error::TransactionLimit(n)) if n==low)
+        );
+        assert!(out.is_empty());
+        log.replay(high, &JsonLinesSink::new(&mut out)).unwrap();
+        assert_eq!(
+            serde_json::from_slice::<serde_json::Value>(&out).unwrap(),
+            expected
+        );
+    }
+}
+
+#[test]
+fn replay_rejects_empty_gtid_and_stale_table_ids_with_valid_crc() {
+    for mode in [RowImageMode::Minimal, RowImageMode::Full] {
+        let mut log = Log::new(mode);
+        log.append(GTID_EVENT, &[]);
+        log.delete();
+        log.append(XID_EVENT, &[0; 8]);
+        let mut output = Vec::new();
+        assert!(matches!(
+            log.replay(1 << 20, &JsonLinesSink::new(&mut output)),
+            Err(Error::Truncated { .. })
+        ));
+        assert!(output.is_empty());
+
+        let mut log = Log::new(mode);
+        log.delete();
+        log.append(XID_EVENT, &[0; 8]);
+        log.append(QUERY_EVENT, &query("BEGIN"));
+        log.append(
+            DELETE_ROWS_EVENT,
+            &rows(1, DELETE_ROWS_EVENT, 3, &[1], &[], &[0, 2, 0, 0, 0]),
+        );
+        log.append(XID_EVENT, &[0; 8]);
+        assert!(matches!(
+            log.replay(1 << 20, &JsonLinesSink::new(&mut output)),
+            Err(Error::MissingTable(1))
+        ));
+        let first: serde_json::Value = serde_json::from_slice(&output).unwrap();
+        assert_eq!(first["pk"]["value"], 42);
     }
 }

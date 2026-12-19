@@ -4,6 +4,8 @@ English | [简体中文](README.zh-CN.md)
 
 MySQL CDC command line powered by `mysql-canal`. The `pikachu` package provides the `pikachu-cdc` executable and its default JSON Lines transaction handler.
 
+Key columns are discovered automatically. Composite keys use `"type":"composite"` and an ordered `value` array of `name`, `type` and `value` entries. Key changes include a complete `previous_pk`.
+
 The product configuration requires a `mysql-canal` child using canal's `AppConfig` directly. Each named canal source requires a `mysql-replication` child using replication's configuration directly. Only product-specific additions belong at the root; none are currently required. The CLI reads `[[mysql-canal.sources]]`, not a standalone canal file. Missing layers, flattened lower-layer fields and unknown fields are rejected. State and TLS paths resolve relative to the product TOML file.
 
 ## Run the CLI
@@ -49,6 +51,10 @@ The filename must match `state.file`, and the file must retain its initial FORMA
 Consumption errors are written to stderr and produce a nonzero exit status; change records use stdout. The default handler flushes stdout before saving a checkpoint, but this is not downstream durable acknowledgement. Consumers must tolerate replay. CDC continues past `SAVEPOINT` and `RELEASE SAVEPOINT` markers inside InnoDB transactions. An explicit `ROLLBACK TO` in the binlog, untracked DDL or another unsupported statement stops CDC with `Error::Statement` before the transaction is acknowledged.
 
 Build from source using the commands above; the executable is `pikachu-cdc`. For embedded CDC and raw replication through one dependency, use `mysql-cdc-rs` (`mysql_cdc_rs`); `mysql-canal` and `mysql-replication` remain available separately. See the [project guide](https://github.com/tiyee/mysql-cdc-rs#readme) for setup, the output contract, compatibility and limitations.
+
+`check` validates connections, server settings, the InnoDB engine, complete table schemas and primary keys. `run --once` checks the transaction boundary at the end of the available stream and cannot be combined with `--reconnect-attempts`.
+
+The read timeout defaults to 90 seconds. Heartbeats use half the timeout, capped at 30 seconds. Restart to pick up a retargeted checkpoint symlink. Corrupt checkpoints are preserved.
 
 ## Row image mode
 

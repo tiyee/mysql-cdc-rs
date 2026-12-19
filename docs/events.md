@@ -89,6 +89,32 @@ Keys carry a type and a value. For example, `{"type":"unsigned","value":42}` is 
 
 **`changed` is not the result of comparing old and new values.** It lists fields MySQL recorded in the after image. A recorded value can equal its previous value.
 
+### Composite primary keys
+
+For `PRIMARY KEY (tenant_id, order_id)`, suppose MINIMAL records only the new order ID. The following extract shows both keys in declaration order, even if the table defines `order_id` first.
+
+```json
+{
+  "pk": {
+    "type": "composite",
+    "value": [
+      {"name": "tenant_id", "type": "unsigned", "value": 100},
+      {"name": "order_id", "type": "text", "value": "A002"}
+    ]
+  },
+  "previous_pk": {
+    "type": "composite",
+    "value": [
+      {"name": "tenant_id", "type": "unsigned", "value": 100},
+      {"name": "order_id", "type": "text", "value": "A001"}
+    ]
+  },
+  "changed": ["order_id"]
+}
+```
+
+Canal starts with the complete before key and replaces only the components present in the after image. It emits `previous_pk` only when a decoded value changes. Both keys use the complete column value even for a prefix such as `order_id(3)`. The example changes only the suffix. The absent tenant ID stays absent from `fields.after`. FULL also compares complete keys, with every column in `changed` for an update.
+
 ## What MINIMAL and FULL record
 
 A row image is the part of a record saved in the log. `before` means data before the operation; `after` means data after it.
@@ -102,7 +128,7 @@ For the same update, the raw log contents can be understood as follows. This is 
 | age | Not recorded | NULL | 20 | NULL |
 | status | Not recorded | Not recorded | active | active |
 
-For the single-key tables supported by CDC, MINIMAL uses the key to identify the record before an update, while the after image contains only the recorded columns. FULL includes all columns in each image.
+For both single-column and composite keys, MINIMAL uses all key columns to identify the record before an update, while the after image contains only the recorded columns. FULL includes all columns in each image.
 
 The **notification fields stay the same**. The difference for this update is:
 
@@ -431,7 +457,7 @@ Both modes return `Field { column: &ColumnInfo, value: RowValue }`:
 | Type and layout | `column.definition` | `wire_type()`, `column_type()`, `nullable()`, `metadata()` |
 | Numeric signedness | `column.unsigned` | Optional metadata; absent signedness is not guessed |
 | Character collation | `column.collation_id` | Optional collation ID |
-| Key metadata | `column.primary_key`, `primary_key_prefix` | Optional membership and prefix length; raw reading still requires no key |
+| Key metadata | `column.primary_key`, `primary_key_prefix` | Optional membership, declaration position (`primary_key_position`) and prefix length; raw reading still requires no key |
 | Logged value | `value` | `RowValue::Null`, `Integer`, `Bytes`, `Decimal` and other variants |
 
 For example, the after-image name field provides ordinal 1, its available name and type definition, and borrowed `RowValue::Bytes(b"Bob")`. `RowValue::Integer` retains the wire width; use `signed()` / `unsigned()` according to known signedness. Text stays as borrowed bytes, and DECIMAL preserves precision and scale.
@@ -591,7 +617,7 @@ If both updates changed the row, Canal delivers only the name update at commit. 
 
 ## Supported data and stopping conditions
 
-CDC requires a single-column primary key: integers, exact DECIMAL, or CHAR/VARCHAR using utf8, utf8mb3, utf8mb4, ascii or latin1. Composite, missing or unsupported keys fail explicitly. Consumers of large integers should use a JSON parser that preserves their precision.
+CDC requires a PRIMARY KEY. Every component must be a non-null integer, exact DECIMAL or CHAR/VARCHAR using utf8, utf8mb3, utf8mb4, ascii or latin1. A UNIQUE index alone is insufficient. Consumers of large integers should use a JSON parser that preserves their precision.
 
 Untracked schema-changing SQL (DDL), unsupported statements/layouts, corrupt or truncated logs, missing keys and metadata mismatches stop consumption. Unacknowledged transactions do not advance disk checkpoints. NULL in a NOT NULL column also fails, including non-key columns.
 

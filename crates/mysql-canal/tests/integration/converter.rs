@@ -77,6 +77,70 @@ fn protocol_events_convert_to_exact_cdc_changes_without_copying_utf8_keys() {
 }
 
 #[test]
+fn remapping_the_same_table_id_replaces_the_composite_key_order() {
+    use mysql_canal::protocol::mysql::file::EventView;
+
+    let first = composite();
+    let mut second = first.clone();
+    second.table = "other".into();
+    second.primary_key_order.reverse();
+    let mut converter = EventConverter::new(
+        vec![first.clone(), second.clone()],
+        VersionRegistry::default(),
+        None,
+        mysql_canal::config::RowImageMode::Minimal,
+    );
+    let mut changes = Vec::new();
+    let mut send = |event_type, log_pos, data: &[u8]| {
+        let event = EventView {
+            event_type,
+            flags: 0,
+            log_pos,
+            data,
+        };
+        converter
+            .convert(event, &mut |change| {
+                changes.push(change.into_owned());
+                Ok(())
+            })
+            .unwrap();
+    };
+    send(FORMAT_DESCRIPTION_EVENT, 100, &format());
+    let delete = rows(
+        1,
+        DELETE_ROWS_EVENT,
+        3,
+        &[3],
+        &[],
+        &[0, 11, 0, 0, 0, 1, b'x'],
+    );
+    for (pos, table) in [(150, &first), (250, &second), (350, &first)] {
+        send(
+            TABLE_MAP_EVENT,
+            pos,
+            &table_map(1, table, &[3, 15, 3], &[100, 0]),
+        );
+        send(DELETE_ROWS_EVENT, pos + 50, &delete);
+    }
+
+    let expected = composite_pk("x", 11);
+    let mut reversed = expected.clone();
+    reversed["value"].as_array_mut().unwrap().reverse();
+    assert_eq!(changes.len(), 3);
+    for (change, (table, pk)) in changes.iter().zip([
+        (&first, &expected),
+        (&second, &reversed),
+        (&first, &expected),
+    ]) {
+        assert_eq!(change.table.as_ref(), table);
+        assert_eq!(&serde_json::to_value(&change.pk).unwrap(), pk);
+        assert_eq!(change.operation, Operation::Delete);
+        assert!(change.previous_pk.is_none());
+        assert!(change.changed.is_empty());
+    }
+}
+
+#[test]
 fn typed_binlog_input_is_delivered_only_after_cdc_commit() {
     let mut processor = Processor::new(
         state(),
@@ -234,5 +298,56 @@ fn full_converter_preserves_mode_across_fde_and_borrows_utf8_keys() {
             converter.convert(view(UPDATE_ROWS_EVENT, &body), &mut |_| panic!("stale row")),
             Err(Error::Invalid(message)) if message == "event before FORMAT_DESCRIPTION"
         ));
+    }
+}
+
+#[test]
+fn commit_and_rollback_clear_both_selected_and_excluded_ids() {
+    use mysql_canal::protocol::mysql::file::EventView;
+    for selected in [true, false] {
+        for boundary in ["COMMIT", "ROLLBACK"] {
+            let mut converter = EventConverter::new(
+                vec![basic()],
+                Default::default(),
+                None,
+                mysql_canal::config::RowImageMode::Minimal,
+            );
+            let mut meta = basic();
+            if !selected {
+                meta.table = "excluded".into();
+            }
+            let mut count = 0;
+            let mut convert = |event_type, data: &[u8]| {
+                converter
+                    .convert(
+                        EventView {
+                            event_type,
+                            data,
+                            flags: 0,
+                            log_pos: 0,
+                        },
+                        &mut |_| {
+                            count += 1;
+                            Ok(())
+                        },
+                    )
+                    .map(|_| ())
+            };
+            let row = rows(7, DELETE_ROWS_EVENT, 3, &[1], &[], &[0, 1, 0, 0, 0]);
+            convert(FORMAT_DESCRIPTION_EVENT, &format()).unwrap();
+            convert(QUERY_EVENT, &query("BEGIN")).unwrap();
+            convert(
+                TABLE_MAP_EVENT,
+                &table_map(7, &meta, &[3, 15, 3], &[100, 0]),
+            )
+            .unwrap();
+            convert(DELETE_ROWS_EVENT, &row).unwrap();
+            convert(QUERY_EVENT, &query(boundary)).unwrap();
+            assert!(matches!(
+                convert(DELETE_ROWS_EVENT, &row),
+                Err(Error::MissingTable(7))
+            ));
+            assert_eq!(count, usize::from(selected));
+        }
     }
 }

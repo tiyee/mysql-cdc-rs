@@ -8,7 +8,10 @@ use mysql_canal::{
     engine::{Replay, checkpoint::State},
     protocol::mysql::version::VersionRegistry,
 };
-use std::{collections::HashSet, path::Path};
+use std::{
+    collections::{BTreeMap, HashSet},
+    path::Path,
+};
 
 fn main() {
     if let Err(error) = run() {
@@ -18,7 +21,7 @@ fn main() {
 }
 fn run() -> Result<()> {
     let args: Vec<_> = std::env::args().collect();
-    let usage = "usage: pikachu-cdc <check|init|run> CONFIG.toml [--row-image SOURCE_ID=minimal|full]... [--track-ddl SOURCE_ID]... [--once]\n       pikachu-cdc replay STATE.json BINLOG_FILE [--row-image minimal|full] [--track-ddl] [--from-position N]\n--once is only valid for run. Each source defaults to row_image = 'minimal'; see README.md";
+    let usage = "usage: pikachu-cdc <check|init|run> CONFIG.toml [--row-image SOURCE_ID=minimal|full]... [--track-ddl SOURCE_ID]... [--once | --reconnect-attempts SOURCE_ID=N]...\n       pikachu-cdc replay STATE.json BINLOG_FILE [--row-image minimal|full] [--track-ddl] [--from-position N]\n--once and --reconnect-attempts are only valid for run and are mutually exclusive. Each source defaults to row_image = 'minimal'; see README.md";
     if args.len() == 1 || args.get(1).is_some_and(|s| s == "--help" || s == "-h") {
         println!("{usage}");
         return Ok(());
@@ -79,6 +82,9 @@ fn run() -> Result<()> {
             let mut config = config::Config::read(Path::new(&args[2]))?;
             let options = online_options(&mut config.canal, &args[3..], command == "run")?;
             let mut canal = Canal::new(config.canal)?;
+            for (source, attempts) in options.reconnect {
+                canal.set_reconnect_attempts(source, attempts)?;
+            }
             for id in options.track_ddl {
                 canal.track_ddl(id)?;
             }
@@ -103,6 +109,7 @@ fn run() -> Result<()> {
 #[derive(Default)]
 struct OnlineOptions<'a> {
     once: bool,
+    reconnect: BTreeMap<&'a str, u32>,
     track_ddl: HashSet<&'a str>,
 }
 
@@ -124,6 +131,22 @@ fn online_options<'a>(
                 if !options.track_ddl.insert(source) {
                     return Err(Error::Invalid(format!(
                         "duplicate --track-ddl source {source}"
+                    )));
+                }
+            }
+            "--reconnect-attempts" if is_run => {
+                let (id, count) = args
+                    .next()
+                    .and_then(|value| value.split_once('='))
+                    .ok_or_else(|| {
+                        Error::Invalid("--reconnect-attempts requires SOURCE_ID=N".into())
+                    })?;
+                let count = count.parse().map_err(|_| {
+                    Error::Invalid("reconnect attempts must be a nonnegative integer".into())
+                })?;
+                if options.reconnect.insert(id, count).is_some() {
+                    return Err(Error::Invalid(format!(
+                        "duplicate reconnect policy for source {id}"
                     )));
                 }
             }
@@ -149,6 +172,11 @@ fn online_options<'a>(
             }
             _ => return Err(Error::Invalid(format!("unexpected option {flag}"))),
         }
+    }
+    if options.once && !options.reconnect.is_empty() {
+        return Err(Error::Invalid(
+            "--reconnect-attempts requires continuous run".into(),
+        ));
     }
     Ok(options)
 }

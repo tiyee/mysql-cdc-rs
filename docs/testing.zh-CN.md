@@ -63,14 +63,15 @@ done
 | 包 | 场景数 | 验证契约 |
 | --- | --- | --- |
 | `mysql-replication` | 4 | 主键预检、上游模式不匹配及跳过设置检查、原始与泛型稀疏/完整镜像、借用 `next_view()` 解码、宽表多行操作、精确值、NULL 及非选中表仍交付 |
-| `mysql-canal` | 14 | CDC 转换、提交事务、来源启动校验与检查点恢复 |
-| `pikachu` | 3 | 在线 `check`/`init`/`run --once`、完整 JSON Lines、过滤、回滚、恢复不重复、DDL 及预检失败位点 |
+| `mysql-canal` | 17 | CDC 转换、提交事务、来源启动校验与检查点恢复 |
+| `pikachu` | 4 | 在线 `check`/`init`/`run --once`、完整 JSON Lines、过滤、回滚、恢复不重复、DDL 及预检失败位点 |
 
-这 21 个场景消费服务器实际生成的 binlog 或查询真实元数据。默认 workspace 测试只编译它们，保持忽略；不使用合成事件替代实库变更。Canal 的 14 个场景通过正式 `SourcePlugin` / `VersionAdapter` / `Processor` / sink 路径运行。CDC 输出比较包含 source、schema、table、operation、精确主键类型/值、previous_pk、changed 与 fields，缺失、额外或重复的事件都会失败。
+这 25 个场景消费服务器实际生成的 binlog 或查询真实元数据。默认 workspace 测试只编译它们，保持忽略；不使用合成事件替代实库变更。Canal 的 17 个场景通过正式 `SourcePlugin` / `VersionAdapter` / `Processor` / sink 路径运行。CDC 输出比较包含 source、schema、table、operation、精确主键类型/值、previous_pk、changed 与 fields，缺失、额外或重复的事件都会失败。
 
 | 场景 | 校验内容 |
 | --- | --- |
-| 启动主键检测 | CDC check/init 及首次/恢复消费拒绝无主键、只有 UNIQUE 索引、联合主键及不支持的类型/字符集；检查点不变，非白名单表不影响校验 |
+| 联合主键 | 预检、CLI 续读、声明顺序、部分及多个分量更新、前缀主键仅后缀变化及主键 DDL 停止 |
+| 启动主键检测 | CDC check/init 及首次/恢复消费拒绝无主键、只有 UNIQUE 索引及不支持的类型/字符集；检查点不变，非白名单表不影响校验 |
 | 单行 INSERT / UPDATE / DELETE | 完整输出、只更新指定字段、写入 NULL、DELETE 的 changed 为空；同时跳过 JSON/时间/DECIMAL/BIT/ENUM/SET/BLOB 值 |
 | 多行操作 | 批量新增、批量更新、批量删除逐行核对；零匹配 UPDATE/DELETE 不输出 |
 | 整数主键 | TINYINT/SMALLINT/MEDIUMINT/INT/BIGINT 的 signed/unsigned 边界及 NULL 跳读，包含 i64::MIN 与 u64::MAX |
@@ -86,11 +87,21 @@ done
 
 这些场景必须串行执行：fixture 创建/删除数据库会产生 DDL，而 CDC 对任何来源的 DDL 都会停止。每个 fixture 有独立 schema、复制 ID 和临时 state，结束或断言失败时尝试清理数据库与状态目录。
 
-`MYSQL_IMAGE` 可选 `mysql:5.7.44`、`mysql:8.0`、`mysql:8.4.0`、`mysql:8.4`、`mysql:9.7.0`、`mysql:9.7` 或 `mysql:26.10`，并将 `CDC_TEST_MYSQL_SERIES` 设为对应的主、次版本号。切换版本前须删除旧测试卷。`.github/workflows/mysql.yml` 在每个版本上运行三包全部 21 个场景，分别使用 MINIMAL 和 FULL 模式，覆盖 5.7、8.0 历史基线，8.4、9.7 LTS 系列和 26.10 Innovation 系列。固定的 8.4.0 和 9.7.0 标签持续验证两个 LTS 首版，系列标签跟踪后续补丁。CI 校验服务器返回的系列号，使用固定镜像时还校验补丁号。测试日志记录实际版本和所选 CDC 适配器。版本范围依据 [MySQL 官方 LTS 说明](https://dev.mysql.com/doc/refman/9.7/en/mysql-releases.html)，新增 LTS 系列时，同步更新原始解析器的生产者版本检查和 CDC 适配器注册表，再用首版和系列镜像验证两种模式。若 Docker 在远端，可通过 SSH 转发专用容器的回环端口，并将 `CDC_TEST_MYSQL_URL` 指向本地转发端口。
+`MYSQL_IMAGE` 可选 `mysql:5.7.44`、`mysql:8.0`、`mysql:8.4.0`、`mysql:8.4`、`mysql:9.7.0`、`mysql:9.7` 或 `mysql:26.10`，并将 `CDC_TEST_MYSQL_SERIES` 设为对应的主、次版本号。切换版本前须删除旧测试卷。`.github/workflows/mysql.yml` 在每个版本上运行三包全部 25 个场景，分别使用 MINIMAL 和 FULL 模式，覆盖 5.7、8.0 历史基线，8.4、9.7 LTS 系列和 26.10 Innovation 系列。固定的 8.4.0 和 9.7.0 标签持续验证两个 LTS 首版，系列标签跟踪后续补丁。CI 校验服务器返回的系列号，使用固定镜像时还校验补丁号。测试日志记录实际版本和所选 CDC 适配器。版本范围依据 [MySQL 官方 LTS 说明](https://dev.mysql.com/doc/refman/9.7/en/mysql-releases.html)，新增 LTS 系列时，同步更新原始解析器的生产者版本检查和 CDC 适配器注册表，再用首版和系列镜像验证两种模式。若 Docker 在远端，可通过 SSH 转发专用容器的回环端口，并将 `CDC_TEST_MYSQL_URL` 指向本地转发端口。
 
 2026-11-06 实测，MySQL **5.7.44、8.0.46、8.4.0、8.4.13、9.7.0、9.7.4 和 26.10.0** 均在两种行镜像模式下通过了当时的全部 20 个场景。另在 5.7.22 和 8.0.11 上单独验证了两种模式的 InnoDB 保存点回归，均通过。另一次混合引擎测试中，8.4.0 从日志中移除了已回滚的 InnoDB 行，9.7.0 的 GTID 一致性检查在写入端拒绝了混写语句（错误 1785）。对于日志中实际保留显式 `ROLLBACK TO` 的情况，合成 QUERY 用例验证了语句报错、零输出以及磁盘检查点保持原值。
 
 另在 MySQL 26.10.0 上使用配置指南中的复制账户权限，写入带 GTID 标签和保存点的事务。两种模式下，原始事件读取器均能解码标签，CLI 在线订阅与同一 binlog 文件的离线回放输出一致，从已保存的检查点继续消费也没有重复。
+
+## 心跳与性能验证
+
+在上述专用 MySQL 8.4 MINIMAL 容器中串行运行。第一项也在 CI 中执行，关闭重试，空闲超过 4 秒后校验唯一一条变更和提交位点。第二项为可选测量，需要启用 `performance_schema.events_statements_history_long` 对应的 consumer，会清空该测试实例的语句历史。每组预热一次，采样五次。最后一项只使用本地文件，按 1、100、1000 个快照分别采样 40 次，报告微秒中位数和 P95。首次打开不清除系统文件缓存。
+
+```sh
+cargo test -p mysql-canal --test mysql_heartbeat --locked -- --ignored --test-threads=1
+cargo test -p mysql-canal --test mysql_startup --locked -- --ignored --nocapture --test-threads=1
+cargo bench -p mysql-canal --bench checkpoint --locked
+```
 
 ## 按模块验证
 

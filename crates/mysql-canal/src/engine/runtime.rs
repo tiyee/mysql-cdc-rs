@@ -1,14 +1,14 @@
 use crate::{
     Error, Result, RunError, SourceFailure,
     config::{AppConfig, SourceEntry},
-    engine::checkpoint::{State, StateLock},
+    engine::checkpoint::{State, StateLock, read_checkpoint, resolve_state_path},
     engine::processor::Processor,
     protocol::mysql::version::VersionRegistry,
     sink::TransactionSink,
     source::{SourceRegistry, SourceSession},
 };
 use std::{
-    collections::HashSet,
+    collections::{HashMap, HashSet},
     sync::{
         Arc,
         atomic::{AtomicBool, Ordering},
@@ -24,6 +24,7 @@ struct Prepared {
     entry: SourceEntry,
     session: Box<dyn SourceSession>,
     state: State,
+    history: Vec<State>,
     _lock: StateLock,
 }
 impl Runtime {
@@ -75,9 +76,13 @@ impl Runtime {
     }
     fn prepare(
         &self,
-        config: AppConfig,
+        mut config: AppConfig,
         initialize_only: bool,
     ) -> std::result::Result<Vec<Prepared>, RunError> {
+        // Pin the target before duplicate detection, locking and any reconnects.
+        for entry in &mut config.sources {
+            entry.config.state_file = resolve_state_path(&entry.config.state_file)?;
+        }
         let sessions = self.connect_all(&config)?;
         // Acquire all locks and inspect existing checkpoints before initializing.
         let locks: Vec<_> = config
@@ -95,7 +100,7 @@ impl Runtime {
                     ))
                     .into());
                 }
-                let state = State::read(&entry.config.state_file)?;
+                let (state, history) = read_checkpoint(&entry.config.state_file)?;
                 state.verify_whitelist(&entry.config)?;
                 if state.source_uuid != session.info().uuid
                     || state.source_id != entry.id
@@ -107,7 +112,7 @@ impl Runtime {
                     ))
                     .into());
                 }
-                Some(state)
+                Some((state, history))
             } else {
                 None
             };
@@ -121,9 +126,10 @@ impl Runtime {
             .zip(locks)
             .zip(saved)
         {
-            let state = match saved {
-                Some(state) => state,
-                None => session.initialize(&entry.id, &entry.config)?,
+            let initialize = saved.is_none();
+            let (state, history) = match saved {
+                Some(saved) => saved,
+                None => (session.initialize(&entry.id, &entry.config)?, Vec::new()),
             };
             state.validate()?;
             state.verify_whitelist(&entry.config)?;
@@ -137,11 +143,14 @@ impl Runtime {
                 ))
                 .into());
             }
-            state.save(&entry.config.state_file)?;
+            if initialize {
+                state.save(&entry.config.state_file)?;
+            }
             ready.push(Prepared {
                 entry,
                 session,
                 state,
+                history,
                 _lock: lock,
             });
         }
@@ -164,13 +173,14 @@ impl Runtime {
         once: bool,
         sink: Arc<dyn TransactionSink>,
     ) -> std::result::Result<(), RunError> {
-        self.run_with_ddl_tracking(config, once, &HashSet::new(), sink)
+        self.run_with_reconnect(config, once, &HashMap::new(), &HashSet::new(), sink)
     }
 
-    pub(super) fn run_with_ddl_tracking(
+    pub(super) fn run_with_reconnect(
         &self,
         config: AppConfig,
         once: bool,
+        reconnect: &HashMap<String, u32>,
         tracked_sources: &HashSet<String>,
         sink: Arc<dyn TransactionSink>,
     ) -> std::result::Result<(), RunError> {
@@ -181,44 +191,27 @@ impl Runtime {
             for prepared in prepared {
                 let sink = Arc::clone(&sink);
                 let cancelled = Arc::clone(&cancelled);
-                let registry = self.versions.clone();
+                let attempts = if once {
+                    0
+                } else {
+                    reconnect.get(&prepared.entry.id).copied().unwrap_or(0)
+                };
                 let source_id = prepared.entry.id.clone();
+                let worker_id = source_id.clone();
                 let track_ddl = tracked_sources.contains(&source_id);
                 let worker = scope.spawn(move || {
                     let _panic_guard = CancelOnPanic(&cancelled);
-                    let Prepared {
-                        entry,
-                        session,
-                        state,
-                        _lock,
-                    } = prepared;
-                    let result = (|| {
-                        let mut processor = Processor::new(
-                            state,
-                            Some(entry.config.state_file.clone()),
-                            entry.config.max_transaction_bytes,
-                            registry,
-                            entry.config.source.adapter.clone(),
-                            entry.config.replication.row_image,
-                        )?;
-                        if track_ddl {
-                            processor = processor.with_ddl_tracking();
-                        }
-                        let mut stream = session.start(&entry.config, processor.state(), once)?;
-                        while !cancelled.load(Ordering::Acquire) {
-                            let Some(event) = stream.next_event()? else {
-                                return processor.finish();
-                            };
-                            if cancelled.load(Ordering::Acquire) {
-                                return Ok(());
-                            }
-                            processor.process(event, sink.as_ref())?;
-                        }
-                        Ok(())
-                    })();
+                    let result = self.consume(
+                        prepared,
+                        once,
+                        attempts,
+                        track_ddl,
+                        sink.as_ref(),
+                        &cancelled,
+                    );
                     if let Err(error) = &result {
                         cancelled.store(true, Ordering::Release);
-                        eprintln!("source {} stopped: {error}", entry.id);
+                        eprintln!("source {} stopped: {error}", worker_id);
                     }
                     result
                 });
@@ -244,6 +237,101 @@ impl Runtime {
                 Err(RunError::Sources(failures))
             }
         })
+    }
+    fn consume(
+        &self,
+        prepared: Prepared,
+        once: bool,
+        limit: u32,
+        track_ddl: bool,
+        sink: &dyn TransactionSink,
+        cancelled: &AtomicBool,
+    ) -> Result<()> {
+        use super::reconnect::{retryable_transport, wait_for_retry};
+        let Prepared {
+            entry,
+            session,
+            mut state,
+            mut history,
+            _lock,
+        } = prepared;
+        let config = &entry.config;
+        let plugin = self.sources.resolve(&config.source.plugin)?;
+        let mut initial = Some(session);
+        let mut attempts = 0;
+        while !cancelled.load(Ordering::Acquire) {
+            let boundary = (state.file.clone(), state.position);
+            let uuid = state.source_uuid.clone();
+            let mut processor = Processor::from_loaded(
+                state,
+                Some(config.state_file.clone()),
+                history,
+                config.max_transaction_bytes,
+                self.versions.clone(),
+                config.source.adapter.clone(),
+                config.replication.row_image,
+            );
+            if track_ddl {
+                processor = processor.with_ddl_tracking();
+            }
+            let session = initial
+                .take()
+                .map_or_else(|| plugin.connect(config, &self.versions), Ok);
+            let stream = session.and_then(|session| {
+                if session.info().uuid != uuid {
+                    return Err(Error::Schema(format!(
+                        "reconnected source UUID differs from checkpoint for {}",
+                        entry.id
+                    )));
+                }
+                session.start(config, processor.state(), once)
+            });
+            let error = match stream {
+                Ok(mut stream) => loop {
+                    if cancelled.load(Ordering::Acquire) {
+                        return Ok(());
+                    }
+                    match stream.next_event() {
+                        Ok(Some(event)) => {
+                            if cancelled.load(Ordering::Acquire) {
+                                return Ok(());
+                            }
+                            processor.process(event, sink)?;
+                        }
+                        Ok(None) => return processor.finish(),
+                        Err(error) => break error,
+                    }
+                },
+                Err(error) => error,
+            };
+            if limit == 0 || !retryable_transport(&error) {
+                return Err(error);
+            }
+            drop(processor);
+            (state, history) = read_checkpoint(&config.state_file)?;
+            state.verify_whitelist(config)?;
+            if state.source_uuid != uuid
+                || state.source_id != entry.id
+                || state.source_plugin != config.source.plugin
+            {
+                return Err(Error::Schema(
+                    "reconnect checkpoint identity mismatch".into(),
+                ));
+            }
+            if state.file != boundary.0 || state.position != boundary.1 {
+                attempts = 0;
+            }
+            if attempts == limit {
+                return Err(error);
+            }
+            attempts += 1;
+            eprintln!(
+                "source {} reconnect {attempts}/{limit} from {}:{} after {error}",
+                entry.id, state.file, state.position
+            );
+            wait_for_retry(attempts, cancelled);
+        }
+        Ok(())
     }
 }
 

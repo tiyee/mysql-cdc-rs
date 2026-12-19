@@ -2,15 +2,14 @@ use super::events::{GENERATED_INVISIBLE_PK_F, RowsEvent, STMT_END_F, TableMapEve
 use crate::{
     CdcImageMode, Change, Error, FieldImage, Operation, Result, RowOperation, TableMeta,
     error::invalid,
-    model::schema::{KeyDecoder, key_decoder},
+    protocol::mysql::key::KeyPlan,
     protocol::mysql::wire::{bit, set_bits},
 };
 use std::{collections::BTreeMap, sync::Arc};
 
 struct TablePlan<M: CdcImageMode> {
     meta: Arc<TableMeta>,
-    pk_index: usize,
-    decode_pk: KeyDecoder,
+    key: KeyPlan,
     signature: Vec<u8>,
     fields: mysql_replication::events::RowsDecoder<M>,
 }
@@ -137,16 +136,30 @@ impl<M: CdcImageMode> Decoder<M> {
         } else {
             before_count
         };
-        if before_count == 0 || after_count == 0 {
-            return Err(invalid("empty row image"));
-        }
-        M::validate_image(
-            operation,
-            count,
-            bit(first, table.pk_index),
-            before_count,
-            after_count,
-        )?;
+        let validation = if before_count == 0 || after_count == 0 {
+            Err(invalid("empty row image"))
+        } else {
+            M::validate_image(
+                operation,
+                count,
+                table.key.matches_bitmap(first, before_count),
+                before_count,
+                after_count,
+            )
+        };
+        validation.map_err(|error| {
+            if M::ROW_IMAGE == crate::config::RowImageMode::Full {
+                describe_full_error(
+                    error,
+                    &table.meta,
+                    operation,
+                    (first, before_count),
+                    (second, after_count),
+                )
+            } else {
+                error
+            }
+        })?;
         let changed: Arc<[u16]> = if operation == Operation::Delete {
             Arc::from([])
         } else {
@@ -170,15 +183,28 @@ impl<M: CdcImageMode> Decoder<M> {
                 rows: images.rows,
             },
         )?;
-        let decode_key = |value| {
-            table
-                .decode_pk
-                .decode(value, &table.meta.columns[table.pk_index])
+        // All rows share their bitmaps. Present slots are overwritten on every
+        // scan, absent ones stay None. Keep the single-column path on the stack.
+        let key = &table.key;
+        let mut single = [None; 2];
+        let mut multiple;
+        let slots = if key.len() == 1 {
+            &mut single[..]
+        } else {
+            multiple = vec![None; key.len() * 2];
+            &mut multiple[..]
         };
-        while let Some(result) = field_rows.next_with_column(table.pk_index as u16) {
+        let (before, after) = slots.split_at_mut(key.len());
+        while let Some(result) =
+            field_rows.next_with_projection(&mut *before, &mut *after, |values, index, value| {
+                if let Some(pos) = key.position(index) {
+                    values[pos] = Some(value);
+                }
+            })
+        {
             use mysql_replication::events::RowReadError;
             let row = result.map_err(|error| match error {
-                RowReadError::UnexpectedNull(i) if usize::from(i) == table.pk_index => {
+                RowReadError::UnexpectedNull(i) if key.position(i).is_some() => {
                     Error::MissingPrimaryKey
                 }
                 RowReadError::UnexpectedNull(_) => {
@@ -188,18 +214,18 @@ impl<M: CdcImageMode> Decoder<M> {
             })?;
             let (pk, previous_pk, fields) = match row {
                 RowOperation::Insert {
-                    after: (image, key),
+                    after: (image, values),
                 } => (
-                    decode_key(key.ok_or(Error::MissingPrimaryKey)?)?,
+                    key.complete(&table.meta, values)?,
                     None,
                     RowOperation::Insert {
                         after: FieldImage::new(&table.meta, image.into()),
                     },
                 ),
                 RowOperation::Delete {
-                    before: (image, key),
+                    before: (image, values),
                 } => (
-                    decode_key(key.ok_or(Error::MissingPrimaryKey)?)?,
+                    key.complete(&table.meta, values)?,
                     None,
                     RowOperation::Delete {
                         before: FieldImage::new(&table.meta, image.into()),
@@ -209,10 +235,10 @@ impl<M: CdcImageMode> Decoder<M> {
                     before: (before, old),
                     after: (after, new),
                 } => {
-                    let old = decode_key(old.ok_or(Error::MissingPrimaryKey)?)?;
-                    let (key, previous) = match new.map(decode_key).transpose()? {
-                        Some(new) if new != old => (new, Some(old)),
-                        _ => (old, None),
+                    let old = key.complete(&table.meta, old)?;
+                    let (key, previous) = match key.updated(&table.meta, &old, new)? {
+                        Some(new) => (new, Some(old)),
+                        None => (old, None),
                     };
                     (
                         key,
@@ -241,8 +267,7 @@ impl<M: CdcImageMode> Decoder<M> {
 }
 
 fn compile<M: CdcImageMode>(meta: Arc<TableMeta>, data: &[u8]) -> Result<TablePlan<M>> {
-    let pk_index = meta.validate()?;
-    let decode_pk = key_decoder(&meta.columns[pk_index])?;
+    let key = KeyPlan::new(&meta)?;
     // Only normalized column data is used; no transport body is reconstructed.
     let mut mapping = mysql_replication::events::TableMapEvent::with_post_header(8);
     mapping.schema = meta.schema.as_bytes();
@@ -279,6 +304,27 @@ fn compile<M: CdcImageMode>(meta: Arc<TableMeta>, data: &[u8]) -> Result<TablePl
                     "{} maximum byte length differs",
                     column.name
                 )));
+            }
+            (
+                MYSQL_TYPE_TINY_BLOB
+                | MYSQL_TYPE_MEDIUM_BLOB
+                | MYSQL_TYPE_LONG_BLOB
+                | MYSQL_TYPE_BLOB,
+                &[width],
+            ) => {
+                let expected = match column.data_type.as_str() {
+                    "tinyblob" | "tinytext" => 1,
+                    "blob" | "text" => 2,
+                    "mediumblob" | "mediumtext" => 3,
+                    "longblob" | "longtext" => 4,
+                    _ => return Err(Error::Schema("unexpected BLOB column type".into())),
+                };
+                if width != expected {
+                    return Err(Error::Schema(format!(
+                        "{} length prefix is {width} bytes, expected {expected}",
+                        column.name
+                    )));
+                }
             }
             (MYSQL_TYPE_BIT, &[partial, bytes])
                 if column.numeric_precision != Some(u32::from(partial) + u32::from(bytes) * 8) =>
@@ -341,12 +387,20 @@ fn compile<M: CdcImageMode>(meta: Arc<TableMeta>, data: &[u8]) -> Result<TablePl
                 column.name
             )));
         }
+        if wire
+            .primary_key_position
+            .is_some_and(|pos| key.position(wire.index) != Some(pos))
+        {
+            return Err(Error::Schema(format!(
+                "{} primary-key order differs",
+                column.name
+            )));
+        }
     }
     Ok(TablePlan {
         fields,
         meta,
-        pk_index,
-        decode_pk,
+        key,
         signature: data.to_vec(),
     })
 }
@@ -397,4 +451,48 @@ fn compatible(sql: &str, ty: u8) -> bool {
                 255
             )
     )
+}
+
+// Inspect column names only on the error path.
+fn describe_full_error(
+    error: Error,
+    table: &TableMeta,
+    operation: Operation,
+    before: (&[u8], usize),
+    after: (&[u8], usize),
+) -> Error {
+    let count = table.columns.len();
+    let mut details = Vec::new();
+    let mut describe = |image, (bits, present): (&[u8], usize)| {
+        if present < count {
+            let missing: Vec<_> = table
+                .columns
+                .iter()
+                .enumerate()
+                .filter(|(index, _)| !bit(bits, *index))
+                .map(|(_, column)| column.name.as_str())
+                .collect();
+            details.push(format!(
+                "{image} {present}/{count} columns (missing {})",
+                missing.join(", ")
+            ));
+        }
+    };
+    if operation != Operation::Insert {
+        describe("before", before);
+    }
+    if operation != Operation::Delete {
+        describe("after", after);
+    }
+    let message = format!(
+        "expected FULL row images for {}.{} {operation:?}: {}",
+        table.schema,
+        table.table,
+        details.join("; ")
+    );
+    match error {
+        Error::Invalid(_) => Error::Invalid(message),
+        Error::Unsupported(_) => Error::Unsupported(message),
+        other => other,
+    }
 }

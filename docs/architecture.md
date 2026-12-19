@@ -60,13 +60,19 @@ Each product source therefore supplies its connection through `mysql-canal → s
 
 **Offline replay** uses an existing checkpoint and matching log file without connecting to MySQL or changing the checkpoint. It is useful for examining logs and reproducing processing behavior.
 
+Connection and stream startup each check current keys in bounded batches. Initialization reads schemas and the starting position under the same global read lock. Recovery reads and validates the checkpoint and history together, then passes them to the source processor. Saves still sync both the temporary file and parent directory. Compact JSON retains every schema version.
+
+Handlers run before the checkpoint is saved. If directory sync fails, replacement may already have happened. Reload from disk before resuming and make handlers idempotent to tolerate replay.
+
 ## Multiple sources
 
 Each source has its own connection, schema, transaction buffer and checkpoint. Record 42 on east and record 42 on west are different records; output `source` distinguishes them.
 
+Canal saves key columns in PRIMARY KEY order with each historical schema. The row decoder captures the selected values in one pass and merges sparse key updates without adding fields to the logged image.
+
 Each source follows its log order. Shared output finishes one transaction before writing another, without interleaving their rows. Separate instances have no single global event order, and initialization is not a cross-instance consistent snapshot.
 
-A source failure stops the run and asks peers to stop between events. A blocked read may wait for its timeout. On restart, sources resume from their individual checkpoints.
+A terminal source failure stops the run and asks peers to stop between events. A blocked read may wait for its timeout. On restart, sources resume from their individual checkpoints.
 
 ## What consumers need to handle
 

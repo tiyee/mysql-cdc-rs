@@ -4,6 +4,12 @@
 
 本页仅说明 CI、版本、打包和发布。系统使用见[README](../README.zh-CN.md)，本地与实库测试命令及覆盖范围见[测试指南](testing.zh-CN.md)，源码和扩展方式见[开发指南](development.zh-CN.md)。四个包保持同版，按 `mysql-replication` → `mysql-canal` → `mysql-cdc-rs` → `pikachu` 的依赖顺序发布。
 
+## 3.0.0 迁移检查
+
+四包同步升级。发布前确认下游穷举匹配处理 `PrimaryKey::Composite`，手工构造的 `TableMeta` 带有 `primary_key_order`，并适配 `validate()` 返回的索引列表。验证旧单列检查点及历史快照可读、单列 JSON 保持不变、联合主键声明顺序在重启与回放时一致。实库回归覆盖字符串前缀、部分键更新与主键 DDL 停止，详见[事件说明](events.zh-CN.md#联合主键)。
+
+发布前确认四个包的精确依赖及锁文件，检查打包日志中的撤回版本警告，解包后编译测试，确保来源重连和联合主键解码模块均已包含。MySQL 8.4 MINIMAL 额外运行短超时心跳测试。检查点恢复测试须覆盖链接改指、损坏文件保全及交付后保存失败。
+
 ## CI 矩阵
 
 `.github/workflows/ci.yml` 在 PR、master 推送和手动执行时运行，也供发布流程复用。
@@ -19,7 +25,7 @@
 
 所有矩阵独立执行，单项失败不会取消其他项。`CI success` 汇总所有任务，可设为分支保护的必需检查。MySQL 矩阵由 `mysql.yml` 统一维护，也可单独手动运行。当前运行时的位点持久化依赖 Unix 文件/目录同步语义，因此测试系统先覆盖 Linux 与 macOS。
 
-MySQL 矩阵按每个系列的 MINIMAL / FULL 两种模式启动专用容器，串行执行 replication、canal 和 CLI 的实库目标。完整场景与本地命令集中维护在[测试指南](testing.zh-CN.md)。合成协议回归和实库验证分别执行，不能互相替代。发布前的 workspace 测试覆盖默认 DDL 停止和按位点跟踪 DDL 的历史回放。
+MySQL 矩阵按每个系列的 MINIMAL / FULL 两种模式启动专用容器，串行执行 replication、canal 和 CLI 的实库目标。完整场景与本地命令集中维护在[测试指南](testing.zh-CN.md)。合成协议回归和实库验证分别执行，不能互相替代。发布前的 workspace 测试覆盖断线后的事务重放、默认 DDL 停止、按位点跟踪 DDL 的历史回放与 FULL 缺列诊断。
 
 截至 2026-11，MySQL 矩阵保留 5.7 与 8.0 历史基线，并覆盖其后全部已发布 LTS 系列 8.4、9.7，依据 [MySQL 官方版本说明](https://dev.mysql.com/doc/refman/9.7/en/mysql-releases.html)。5.7 固定最终版 `mysql:5.7.44`，其余分别使用 `mysql:8.0`、`mysql:8.4`、`mysql:9.7` 系列标签跟踪可用补丁；不用 `latest` 或 `lts` 替代显式系列。两个 LTS 系列还固定测试首版 `mysql:8.4.0` 和 `mysql:9.7.0`，包括 InnoDB 保存点回滚后的输出与恢复。实际补丁版本会写入测试日志，并用 `CDC_TEST_MYSQL_SERIES` 校验镜像确实属于对应系列。新增 LTS 系列时，同步更新复制库的生产者版本检查和 Canal 的 `VersionRegistry`，并在矩阵中加入首版及系列标签。26.10 Innovation 单独使用 `mysql:26.10` 系列标签，在相同的两种镜像模式下执行完整实库测试。9.0 保留内置适配器，实库矩阵不单列该系列。
 
@@ -60,7 +66,7 @@ cargo publish --locked --registry crates-io --package pikachu
 
 ## 发布版本
 
-当前四个包的清单版本为 `2.2.1`，本页说明版本打包和发布的准备与执行流程。配置以[当前配置指南](configuration.zh-CN.md)为准，事件类型和 MINIMAL/FULL 输出契约见[事件参考](events.zh-CN.md)。
+当前四个包的清单版本为 `3.0.0`，本页说明版本打包和发布的准备与执行流程。配置以[当前配置指南](configuration.zh-CN.md)为准，事件类型和 MINIMAL/FULL 输出契约见[事件参考](events.zh-CN.md)。
 
 首版事件 API 使用 `BinlogEvent<M>` 泛型贯穿模式；ROWS 自动关联历史列定义，行操作采用 `RowOperation`，FULL / MINIMAL 的 `field()` 分别返回 `Field` / `Option<Field>`，越界均报错。发布检查应包含双语事件文档、可编译示例、元数据/生命周期回归和实库自动绑定场景；不保留早期设计的旧签名或兼容别名。`canal::Canal::new(AppConfig)` 在 canal 模块内管理来源生命周期，聚合库仅重导出两个库模块，FULL / MINIMAL 泛型属于复制事件及 Canal 解码器；发布前校验混合来源的事务交付及各自检查点。版本保护以 workspace 根清单为入口，并核对根目录 `Cargo.lock` 中的四包版本。
 
@@ -106,10 +112,10 @@ git ls-remote origin "refs/tags/$RELEASE_TAG" "refs/tags/$RELEASE_TAG^{}"
 
 ```toml
 [dependencies]
-mysql-cdc-rs = "2.2.1"
+mysql-cdc-rs = "3.0.0"
 ```
 
-统一库入口为 [mysql-cdc-rs](https://crates.io/crates/mysql-cdc-rs)，API 文档为 [docs.rs](https://docs.rs/mysql-cdc-rs)，直接导入 `mysql_cdc_rs`。聚合库根路径仅重导出 `canal` 与 `replication`：事务消费通过 `canal::Canal::new` 构造，配置和错误类型从对应模块导入；底层 [mysql-canal](https://crates.io/crates/mysql-canal) 与 [mysql-replication](https://crates.io/crates/mysql-replication) 仍可独立使用。CLI 使用 `cargo install pikachu --version 2.2.1 --locked` 安装，命令名为 `pikachu-cdc`。四个包清单版本均为 `2.2.1`。工作流本身不会创建 GitHub Release 或推送 Git tag。
+统一库入口为 [mysql-cdc-rs](https://crates.io/crates/mysql-cdc-rs)，API 文档为 [docs.rs](https://docs.rs/mysql-cdc-rs)，直接导入 `mysql_cdc_rs`。聚合库根路径仅重导出 `canal` 与 `replication`：事务消费通过 `canal::Canal::new` 构造，配置和错误类型从对应模块导入；底层 [mysql-canal](https://crates.io/crates/mysql-canal) 与 [mysql-replication](https://crates.io/crates/mysql-replication) 仍可独立使用。CLI 使用 `cargo install pikachu --version 3.0.0 --locked` 安装，命令名为 `pikachu-cdc`。四个包清单版本均为 `3.0.0`。工作流本身不会创建 GitHub Release 或推送 Git tag。
 
 四个包发布不是原子操作。若部分包已上传而后续包失败，先确认各 crate 的实际状态，不要直接重跑整个发布 job 重复上传；可按依赖顺序恢复尚未发布的包。已成功上传的版本不能重复发布；修改内容需要同步增加四个包的版本号，并使用匹配的新 tag。
 

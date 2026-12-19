@@ -195,9 +195,9 @@ pub enum RowReadError {
     UnexpectedNull(u16),
 }
 
-/// A typed image and the selected column value, or None when it was not logged.
-pub type ProjectedOperation<'a, M> =
-    RowOperation<(<M as BinlogMode>::Image<'a>, Option<RowValue<'a>>)>;
+/// A typed image paired with its projection. The default selects a single column.
+pub type ProjectedOperation<'a, M, T = Option<RowValue<'a>>> =
+    RowOperation<(<M as BinlogMode>::Image<'a>, T)>;
 
 /// A mode-specific streaming iterator. It yields one error and then stops.
 pub struct Rows<'a, M: BinlogMode> {
@@ -219,19 +219,43 @@ impl<'a, M: BinlogMode> Rows<'a, M> {
         &mut self,
         index: u16,
     ) -> Option<std::result::Result<ProjectedOperation<'a, M>, RowReadError>> {
-        self.read(Some(index), |image, value| {
-            Ok((M::Image::try_from(image)?, value))
+        if !self.done && self.rows.invalid_selection(index) {
+            self.done = true;
+            return Some(Err(invalid("selected column outside row image").into()));
+        }
+        self.next_with_projection(None, None, |slot, i, value| {
+            if i == index {
+                *slot = Some(value);
+            }
         })
     }
-    fn read<T>(
+
+    /// Captures selected values during the validation pass, using one accumulator
+    /// per image. The callback receives the absolute index of each logged field,
+    /// including SQL NULL. Missing fields leave the accumulator untouched.
+    /// Discard partial results if a later field fails validation.
+    pub fn next_with_projection<T>(
         &mut self,
-        selected: Option<u16>,
-        map: impl Fn(RowImage<'a>, Option<RowValue<'a>>) -> Result<T>,
-    ) -> Option<std::result::Result<RowOperation<T>, RowReadError>> {
+        before: T,
+        after: T,
+        capture: impl Fn(&mut T, u16, RowValue<'a>),
+    ) -> Option<std::result::Result<ProjectedOperation<'a, M, T>, RowReadError>> {
+        self.read(before, after, capture, |image, values| {
+            Ok((M::Image::try_from(image)?, values))
+        })
+    }
+
+    fn read<T, U>(
+        &mut self,
+        before: T,
+        after: T,
+        capture: impl Fn(&mut T, u16, RowValue<'a>),
+        map: impl Fn(RowImage<'a>, T) -> Result<U>,
+    ) -> Option<std::result::Result<RowOperation<U>, RowReadError>> {
         if self.done {
             return None;
         }
-        let result = self.rows.read(selected, map)?;
+        let result = self.rows.read(before, after, capture, map)?;
         self.done = result.is_err();
         Some(result)
     }
@@ -239,7 +263,7 @@ impl<'a, M: BinlogMode> Rows<'a, M> {
 impl<'a, M: BinlogMode> Iterator for Rows<'a, M> {
     type Item = Result<Row<'a, M>>;
     fn next(&mut self) -> Option<Self::Item> {
-        self.read(None, |image, _| M::Image::try_from(image))
+        self.read((), (), |_, _, _| {}, |image, _| M::Image::try_from(image))
             .map(|result| {
                 result
                     .map(|operation| Row { operation })

@@ -20,7 +20,9 @@ mysql-cdc-rs ──────────> mysql-canal + mysql-replication
 | [pikachu](crates/pikachu/README.md) | `pikachu-cdc` | CLI product built on canal, with JSON Lines output |
 | [mysql-cdc-rs](crates/mysql-cdc/README.md) | Unified Rust library | Unified library entry point re-exporting both libraries |
 
-All four package manifests specify **2.2.1** and require Rust **1.89+**. The real-server matrix covers the historical Oracle MySQL 5.7 and 8.0 series, the 8.4 and 9.7 LTS series, and the 26.10 Innovation series. It tests the first and latest available Docker patch in each LTS series. Built-in adapters also accept 8.1–8.3 and 9.0. See the [testing guide](docs/testing.md).
+In 3.0, Rust callers matching every `PrimaryKey` variant must handle `Composite`. Single-column JSON and existing single-key checkpoints remain compatible. See the [API migration notes](docs/event-api.md#composite-keys-in-30).
+
+All four package manifests specify **3.0.0** and require Rust **1.89+**. The real-server matrix covers the historical Oracle MySQL 5.7 and 8.0 series, the 8.4 and 9.7 LTS series, and the 26.10 Innovation series. It tests the first and latest available Docker patch in each LTS series. Built-in adapters also accept 8.1–8.3 and 9.0. See the [testing guide](docs/testing.md).
 
 ## CLI example
 
@@ -66,6 +68,12 @@ Pikachu requires a `mysql-canal` child; every canal source requires a `mysql-rep
 | `pikachu-cdc replay local-state.json /path/to/binlog.000001` | Replay one file using historical schema without changing state |
 
 To track column renames and appended INT columns for a named source, run `pikachu-cdc run cdc.toml --track-ddl local` or call `canal.track_ddl("local")?`. The checkpoint records schema versions by binlog file and position. See the [supported ALTER forms and replay options](docs/configuration.md#ddl-tracking).
+
+For continuous consumption, pass `--reconnect-attempts local=5` to enable bounded reconnection for local, or call `canal.set_reconnect_attempts("local", 5)?` in Rust. The default is zero. When DDL stops consumption or a QUERY fails to decode, stderr reports the source, event end position and last checkpoint. FULL image errors identify the table, operation and missing columns in each incomplete image.
+
+`check` validates connections, server settings, the InnoDB engine, complete table schemas and primary keys. `run --once` checks the transaction boundary at the end of the available stream and cannot be combined with `--reconnect-attempts`.
+
+The read timeout defaults to 90 seconds. Heartbeats use half the timeout, capped at 30 seconds. Restart to pick up a retargeted checkpoint symlink. Corrupt checkpoints are preserved.
 
 ## What an update produces
 
@@ -123,7 +131,7 @@ To integrate from local source, use the dependency below; replace `/path/to/mysq
 
 ```toml
 [dependencies]
-mysql-cdc-rs = { version = "2.2.1", path = "/path/to/mysql-cdc-rs/crates/mysql-cdc" }
+mysql-cdc-rs = { version = "3.0.0", path = "/path/to/mysql-cdc-rs/crates/mysql-cdc" }
 ```
 
 ```rust,no_run
@@ -166,7 +174,7 @@ Compare the [MINIMAL JSON example](docs/events.md#minimal-json) and [FULL JSON e
 - Initial consumption starts at the current committed position without a full snapshot. Recovery uses historical schema from the checkpoint.
 - Complete transactions are delivered after COMMIT; rollback discards changes. Checkpoints are saved after every handler succeeds. Failures can cause replay, so handlers must be idempotent.
 - InnoDB applications can set, release and roll back to savepoints. MySQL normally removes reverted rows from the binlog before COMMIT. If the binlog contains an explicit `ROLLBACK TO` (for example, after a nontransactional write), CDC stops at that statement and retains the last acknowledged checkpoint.
-- Keys must be single-column integers, exact DECIMAL or CHAR/VARCHAR in supported character sets. Untracked DDL, unknown layouts and unsupported data stop consumption with an error.
+- Single-column and composite primary keys support integers, exact DECIMAL and CHAR/VARCHAR in supported character sets. Composite keys list named, typed values in PRIMARY KEY order. [JSON example](docs/events.md#composite-primary-keys) Untracked DDL, unknown layouts and unsupported data stop consumption with an error.
 - Each source owns its connection and checkpoint; there is no global ordering across sources.
 
 ## Documentation

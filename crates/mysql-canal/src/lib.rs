@@ -30,8 +30,8 @@ pub use engine::Canal;
 pub use error::{Error, Result, RunError, SourceFailure};
 pub use model::{
     CdcImageMode, Change, ColumnMeta, CommittedTransaction, DecimalValue, Field, FieldImage,
-    Fields, Full, IntegerValue, Minimal, Operation, OwnedChange, OwnedFieldImage, PrimaryKey,
-    RowOperation, RowValue, TableMeta,
+    Fields, Full, IntegerValue, KeyPart, KeyValue, Minimal, Operation, OwnedChange,
+    OwnedFieldImage, PrimaryKey, RowOperation, RowValue, TableMeta,
 };
 pub use protocol::mysql::Decoder;
 pub use sink::TransactionHandler;

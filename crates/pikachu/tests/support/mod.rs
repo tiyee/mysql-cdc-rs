@@ -23,6 +23,7 @@ pub fn basic() -> TableMeta {
     name.charset = Some("utf8mb4".into());
     name.octet_length = Some(100);
     TableMeta {
+        primary_key_order: vec![],
         schema: "app".into(),
         table: "users".into(),
         columns: vec![pk, name, column("age", "int", false)],

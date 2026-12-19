@@ -4,6 +4,8 @@
 
 基于 `mysql-canal` 的 MySQL CDC 命令行工具。`pikachu` 包提供 `pikachu-cdc` 可执行文件及默认 JSON Lines 事务处理器。
 
+无需配置主键列。联合主键使用 `"type":"composite"`，`value` 按声明顺序列出 `name`、`type`、`value`。主键变化时附完整的 `previous_pk`。
+
 产品配置必须包含 `mysql-canal` 子配置，直接使用 Canal 的 `AppConfig`；每个具名来源再包含 `mysql-replication` 子配置，直接使用复制库配置。根层仅填写产品增量配置，目前没有额外必填项。CLI 使用 `[[mysql-canal.sources]]`，不能直接读取独立 Canal 文件。缺失层级、摊平的下层字段和未知字段均报错；state 与 TLS 路径相对产品 TOML 文件解析。
 
 ## 运行 CLI
@@ -49,6 +51,10 @@ export MYSQL_WEST_URL='mysql://cdc:password@127.0.0.1:3307'
 消费错误写入 stderr，并返回非零退出码；变更记录使用 stdout。默认处理器在保存检查点前 flush stdout，但这不代表下游持久化确认，消费方须容忍重放。CDC 可以继续处理 InnoDB 事务中的 `SAVEPOINT` 和 `RELEASE SAVEPOINT` 标记。若 binlog 中出现显式 `ROLLBACK TO`、未跟踪的 DDL 或其他不支持的语句，CDC 在确认该事务前以 `Error::Statement` 停止。
 
 按上文从源码构建，命令名为 `pikachu-cdc`。嵌入式 CDC 与原始复制可统一依赖 `mysql-cdc-rs`（`mysql_cdc_rs`）；`mysql-canal` 和 `mysql-replication` 仍可单独使用。配置步骤、输出契约、兼容矩阵和限制见[项目说明](https://github.com/tiyee/mysql-cdc-rs/blob/master/README.zh-CN.md)。
+
+`check` 校验连接、服务器设置、InnoDB 引擎、完整表结构和主键。`run --once` 读到当前流结束后检查事务边界，不能与 `--reconnect-attempts` 同用。
+
+读取超时默认为 90 秒，心跳周期为读取超时的一半，最长 30 秒。检查点链接在启动时解析，改指后需重启。损坏的检查点不会被自动覆盖。
 
 ## 行镜像模式
 

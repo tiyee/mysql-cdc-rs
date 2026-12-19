@@ -138,7 +138,14 @@ fn mysql_primary_key_preflight_validates_only_selected_tables_before_binlog_requ
         ),
         ("no_key", "id INT"),
         ("unique_key", "id INT NOT NULL UNIQUE"),
-        ("composite_key", "id INT, note INT, PRIMARY KEY(id,note)"),
+        (
+            "composite_key",
+            "id INT, note VARCHAR(10) CHARACTER SET utf8mb4, PRIMARY KEY(note,id)",
+        ),
+        (
+            "bad_composite",
+            "id INT, note BINARY(4), PRIMARY KEY(id,note)",
+        ),
         ("binary_key", "id BINARY(4) PRIMARY KEY"),
         ("float_key", "id FLOAT PRIMARY KEY"),
         ("double_key", "id DOUBLE PRIMARY KEY"),
@@ -152,6 +159,7 @@ fn mysql_primary_key_preflight_validates_only_selected_tables_before_binlog_requ
     let schema = fixture.schema.clone();
     let selected = [
         "signed_key",
+        "composite_key",
         "unsigned_key",
         "decimal_key",
         "char_key",
@@ -188,18 +196,12 @@ fn mysql_primary_key_preflight_validates_only_selected_tables_before_binlog_requ
         matches!(validate_primary_keys(&mut fixture.conn, []), Err(Error::Invalid(message)) if message == "primary-key check requires at least one table")
     );
     for (table, reason) in [
-        ("no_key", "requires exactly one primary-key column; found 0"),
+        ("no_key", "requires a primary key"),
+        ("unique_key", "requires a primary key"),
+        ("missing_table", "requires a primary key"),
         (
-            "unique_key",
-            "requires exactly one primary-key column; found 0",
-        ),
-        (
-            "missing_table",
-            "requires exactly one primary-key column; found 0",
-        ),
-        (
-            "composite_key",
-            "requires exactly one primary-key column; found 2",
+            "bad_composite",
+            "note: primary-key type binary; use integer, DECIMAL, CHAR or VARCHAR",
         ),
         (
             "binary_key",
@@ -219,7 +221,7 @@ fn mysql_primary_key_preflight_validates_only_selected_tables_before_binlog_requ
         ),
         ("gbk_key", "id: primary-key charset Some(\"gbk\")"),
     ] {
-        let separator = if reason.starts_with("id:") { "." } else { " " };
+        let separator = if reason.contains(": ") { "." } else { " " };
         let expected = format!("{schema}.{table}{separator}{reason}");
         unsupported(
             validate_primary_keys(&mut fixture.conn, [(schema.as_str(), table)]),

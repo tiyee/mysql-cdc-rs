@@ -4,13 +4,15 @@
 
 mysql-cdc 的底层 Rust 库，负责同步监听 MySQL binlog、解析协议并生成 `BinlogEvent`。可按需解码原始增删改行镜像；CDC 通用事件、事务交付和检查点由上层 `mysql-canal` 管理。
 
+可选的 `primary_key::validate_primary_keys` 逐列校验单列和联合主键。原始事件读取无需主键。`Rows::next_with_projection` 可在一次行扫描中捕获多列。
+
 ## 读取本地 binlog
 
 通过本地源码集成时，使用以下依赖，请将 `/path/to/mysql-cdc-rs` 替换为实际仓库路径。
 
 ```toml
 [dependencies]
-mysql-replication = { version = "2.2.1", path = "/path/to/mysql-cdc-rs/crates/mysql-replication" }
+mysql-replication = { version = "3.0.0", path = "/path/to/mysql-cdc-rs/crates/mysql-replication" }
 ```
 
 ```rust,no_run
@@ -60,6 +62,8 @@ fn main() -> Result<()> {
 ```
 
 凭据从 `MYSQL_URL` 环境变量读取。`row_image` 校验服务器设置，不修改 MySQL；文件与起点由调用者提供。`next_frame()` 返回已校验原始帧，在线 `next_view()` 直接借用驱动 body。
+
+连接时按读取超时的一半设置心跳，最长 30 秒。默认读取超时为 90 秒。`ReplicationConnection` 和 `ReplicationStream<M>` 的 `from_connection` 沿用 30 秒心跳。自行建立连接时，使用 `from_connection_with_read_timeout(conn, config, timeout)` 传入已设置的 socket 读取超时。此调用只设置心跳，不修改 socket。
 
 ## 实例化时固定模式
 

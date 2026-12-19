@@ -4,13 +4,17 @@ English | [简体中文](README.zh-CN.md)
 
 One dependency for MySQL CDC and replication. This facade re-exports `mysql-canal` and `mysql-replication`, preserving their types, lifetimes and behavior.
 
+In 3.0, `canal::PrimaryKey::Composite` holds `canal::KeyPart` entries in declaration order. Add a branch for it in exhaustive matches.
+
+Handlers run before the checkpoint is saved. If directory sync fails, replacement may already have happened. Reload from disk before resuming and make handlers idempotent to tolerate replay.
+
 The processing layers are `pikachu → mysql-canal → mysql-replication`; this facade provides access to the two libraries without adding a processing stage. Use `replication` to subscribe to binlogs, parse protocol events and optionally inspect sparse raw row images with `events::RowsDecoder<M>`. Use `canal::Canal` for whitelist-based conversion, committed transaction handlers and checkpoint recovery. See the [architecture guide](https://github.com/tiyee/mysql-cdc-rs/blob/master/docs/architecture.md) for the event flow and boundaries.
 
 To integrate from local source, use the dependency below; replace `/path/to/mysql-cdc-rs` with your checkout path.
 
 ```toml
 [dependencies]
-mysql-cdc-rs = { version = "2.2.1", path = "/path/to/mysql-cdc-rs/crates/mysql-cdc" }
+mysql-cdc-rs = { version = "3.0.0", path = "/path/to/mysql-cdc-rs/crates/mysql-cdc" }
 ```
 
 The Rust import path is `mysql_cdc_rs`. The crate root only re-exports `canal` and `replication`. Use `canal::Canal` for the consumer lifecycle, `canal::config::AppConfig` for its configuration and `canal::Error` / `canal::Result` for its errors. Raw readers, streams, configuration and errors belong to `replication`. The aggregate has no consumer instance, configuration or error type of its own.
@@ -33,6 +37,32 @@ fn main() -> Result<()> {
         Ok(())
     });
     canal.run()
+}
+```
+
+For a custom source with `PRIMARY KEY (tenant_id, order_id)`, mark the key columns with `primary_key: true` and keep the table columns in their original order.
+
+```rust
+use mysql_cdc_rs::canal::{ColumnMeta, PrimaryKey, Result, TableMeta};
+
+fn orders(columns: Vec<ColumnMeta>) -> Result<TableMeta> {
+    // Table order: order_id, note, tenant_id. Both key columns are marked NOT NULL.
+    let table = TableMeta {
+        schema: "app".into(),
+        table: "orders".into(),
+        columns,
+        primary_key_order: vec![2, 0],
+    };
+    table.validate()?;
+    Ok(table)
+}
+
+fn inspect(key: &PrimaryKey<'_>) {
+    if let PrimaryKey::Composite(parts) = key {
+        for part in parts {
+            println!("{} = {:?}", part.name, part.value);
+        }
+    }
 }
 ```
 

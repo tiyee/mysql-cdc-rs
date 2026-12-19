@@ -4,13 +4,15 @@ English | [简体中文](README.zh-CN.md)
 
 The middle layer in mysql-cdc. Built on `mysql-replication`, it converts binlogs to normalized CDC changes and manages transactions, historical schema and checkpoints. `pikachu` supplies the CLI; this library has no default output handler.
 
+Version 3.0 adds `PrimaryKey::Composite`. Each `KeyPart` carries a name and an exact `KeyValue` in declaration order. Key changes include the complete old key in `previous_pk`. Existing single-key checkpoints remain readable.
+
 ## Listen for committed transactions
 
 To integrate from local source, use the dependency below; replace `/path/to/mysql-cdc-rs` with your checkout path.
 
 ```toml
 [dependencies]
-mysql-canal = { version = "2.2.1", path = "/path/to/mysql-cdc-rs/crates/mysql-canal" }
+mysql-canal = { version = "3.0.0", path = "/path/to/mysql-cdc-rs/crates/mysql-canal" }
 ```
 
 ```rust,no_run
@@ -60,6 +62,10 @@ fn full_decoder(tables: Vec<TableMeta>) -> Result<Decoder<Full>> {
 ```
 
 Use `Decoder::<Minimal>::new(tables)` for MINIMAL. Both modes deliver the same `Change` / `CommittedTransaction` API; MINIMAL retains only logged fields, while FULL retains every column in each applicable image; FULL `changed` includes every after-image column, even unchanged values. See the [listener example](examples/listen.rs).
+
+When using `Processor` directly, reload the checkpoint and construct a new processor after a failure inside a transaction or GTID group, a handler error or a persistence failure. The failed instance rejects `process`, `process_binlog` and `finish`. An idle processor with no open GTID group can accept a corrected format description after a format error. Online consumption stops on protocol errors.
+
+`state_file` may be a symlink to an existing file. Startup checks for duplicate targets and locks each resolved path. Reconnects use the same path until restart. Dangling links and cycles fail. A new file needs an existing parent directory. `State::save` validates existing checkpoints and preserves corrupt bytes. Back up a damaged file and restore a valid snapshot matching the source and position.
 
 ## Offline replay
 

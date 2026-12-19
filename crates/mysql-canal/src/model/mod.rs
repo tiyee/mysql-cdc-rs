@@ -5,7 +5,7 @@ pub mod mode;
 pub mod schema;
 pub mod transaction;
 
-pub use change::{Change, Operation, OwnedChange, PrimaryKey};
+pub use change::{Change, KeyPart, KeyValue, Operation, OwnedChange, PrimaryKey};
 pub use field::{
     DecimalValue, Field, FieldImage, Fields, IntegerValue, OwnedFieldImage, RowOperation, RowValue,
 };

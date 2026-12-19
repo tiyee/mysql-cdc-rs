@@ -34,13 +34,7 @@ impl SourcePlugin for MysqlSource {
             config.source.adapter.as_deref(),
             config.replication.row_image,
         )?;
-        primary_key::validate_primary_keys(
-            &mut conn,
-            config
-                .tables
-                .iter()
-                .map(|t| (t.schema.as_str(), t.table.as_str())),
-        )?;
+        primary_key::key_names(&mut conn, &config.tables)?;
         let info = ServerInfo {
             uuid,
             version,
@@ -85,26 +79,41 @@ impl SourceSession for MysqlSession {
             .replication_config(&state.file, state.position)?;
         replication.non_blocking = once;
         let mut conn = self.conn;
-        primary_key::validate_primary_keys(
-            &mut conn,
-            config
-                .tables
-                .iter()
-                .map(|t| (t.schema.as_str(), t.table.as_str())),
-        )?;
+        primary_key::key_names(&mut conn, &config.tables)?;
         Ok(Box::new(MysqlEvents {
-            stream: ReplicationConnection::from_connection(conn, replication)?,
+            once,
+            stream: ReplicationConnection::from_connection_with_read_timeout(
+                conn,
+                replication,
+                std::time::Duration::from_secs(config.replication.read_timeout_secs),
+            )?,
         }))
     }
 }
 struct MysqlEvents {
+    once: bool,
     stream: ReplicationConnection,
 }
 impl EventStream for MysqlEvents {
     fn next_event(&mut self) -> Result<Option<EventView<'_>>> {
-        Ok(self.stream.next_view()?.map(EventView::from))
+        mysql_stream_event(self.stream.next_view()?, self.once)
     }
 }
+fn mysql_stream_event(
+    view: Option<mysql_replication::EventView<'_>>,
+    once: bool,
+) -> Result<Option<EventView<'_>>> {
+    match view {
+        Some(event) => Ok(Some(EventView::from(event))),
+        None if once => Ok(None),
+        None => Err(std::io::Error::new(
+            std::io::ErrorKind::ConnectionAborted,
+            "MySQL ended the continuous binlog stream",
+        )
+        .into()),
+    }
+}
+
 pub fn connect(config: &Config) -> Result<Conn> {
     Ok(mysql_replication::stream::connect(
         &config.replication.connection_config()?,
@@ -139,15 +148,9 @@ pub fn inspect_server(
     Ok((uuid, version, adapter))
 }
 pub fn load_tables(conn: &mut Conn, config: &Config) -> Result<Vec<TableMeta>> {
-    primary_key::validate_primary_keys(
-        conn,
-        config
-            .tables
-            .iter()
-            .map(|t| (t.schema.as_str(), t.table.as_str())),
-    )?;
+    let ordered_keys = primary_key::key_names(conn, &config.tables)?;
     let mut tables = Vec::with_capacity(config.tables.len());
-    for table in &config.tables {
+    for (table, keys) in config.tables.iter().zip(ordered_keys) {
         let params = params! { "schema" => &table.schema, "table" => &table.table };
         let engine: Option<String> = conn.exec_first("SELECT ENGINE FROM information_schema.TABLES WHERE TABLE_SCHEMA=:schema AND TABLE_NAME=:table", params.clone())?;
         if engine.as_deref() != Some("InnoDB") {
@@ -199,12 +202,26 @@ pub fn load_tables(conn: &mut Conn, config: &Config) -> Result<Vec<TableMeta>> {
                 extra,
             });
         }
-        let meta = TableMeta {
+        let mut primary_key_order = Vec::with_capacity(keys.len());
+        for name in keys {
+            let index = columns
+                .iter()
+                .position(|c| c.name == name)
+                .and_then(|i| u16::try_from(i).ok())
+                .ok_or_else(|| Error::Schema(format!("missing primary-key column {name}")))?;
+            primary_key_order.push(index);
+        }
+        let mut meta = TableMeta {
+            primary_key_order,
             schema: table.schema.clone(),
             table: table.table.clone(),
             columns,
         };
         meta.validate()?;
+        // Preserve the v1 single-key representation after checking membership.
+        if meta.primary_key_order.len() == 1 {
+            meta.primary_key_order.clear();
+        }
         tables.push(meta);
     }
     Ok(tables)
@@ -249,4 +266,16 @@ fn initialize_with_adapter(
     let state = result?;
     unlock?;
     Ok(state)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn mysql_stream_terminator_completes_only_a_single_pass() {
+        assert!(matches!(mysql_stream_event(None, true), Ok(None)));
+        assert!(matches!(mysql_stream_event(None, false), Err(Error::Io(e))
+            if e.kind() == std::io::ErrorKind::ConnectionAborted));
+    }
 }

@@ -2283,3 +2283,82 @@ fn tagged_previous_gtids_preserve_mixed_tags_intervals_and_owned_views() {
     invalid[0] = 2;
     assert!(matches!(parsed.decode(&invalid), Err(Error::Invalid(_))));
 }
+
+#[test]
+fn projections_capture_logged_values_by_absolute_index_and_stop_on_truncation() {
+    use mysql_replication::events::{RowOperation, RowReadError};
+    let decoder = rows_decoder(&[1, 15, 1], &[10, 0], &[2]);
+    let body = rows_body(
+        3,
+        &[5, 2],
+        &[0, 1, 10, 0, 1, b'x', 0, 2, 20, 1, 0, 3, 30, 0, 2, b'y'],
+        true,
+    );
+    let event = rows_event(&body, RowsKind::Update, true);
+    let mut rows = decoder.rows(&event).unwrap();
+    let mut next = || {
+        rows.next_with_projection([None; 3], [None; 3], |slots, index, value| {
+            slots[usize::from(index)] = Some(value);
+        })
+    };
+    for id in [1, 2] {
+        let RowOperation::Update {
+            before: (image, a),
+            after: (_, b),
+        } = next().unwrap().unwrap()
+        else {
+            panic!()
+        };
+        assert_eq!(image.column_indices(), &[0, 2]);
+        assert!(matches!(a[0],Some(RowValue::Integer(n)) if n.unsigned()==id));
+        assert_eq!(a[1], None);
+        assert!(matches!(a[2],Some(RowValue::Integer(n)) if n.unsigned()==id*10));
+        assert_eq!(
+            b,
+            [
+                None,
+                Some(if id == 1 {
+                    RowValue::Bytes(b"x")
+                } else {
+                    RowValue::Null
+                }),
+                None
+            ]
+        );
+    }
+    assert!(matches!(
+        next(),
+        Some(Err(RowReadError::Protocol(Error::Truncated { .. })))
+    ));
+    assert!(next().is_none());
+    let mut rows = decoder.rows(&event).unwrap();
+    assert!(matches!(
+        rows.next_with_column(3),
+        Some(Err(RowReadError::Protocol(Error::Invalid(_))))
+    ));
+    assert!(rows.next().is_none());
+}
+
+#[test]
+fn ordinary_and_anonymous_gtids_have_different_zero_gno_rules() {
+    for kind in [GTID_EVENT, ANONYMOUS_GTID_EVENT] {
+        for size in [0, 24, 25] {
+            let bytes = file_bytes(&[
+                frame(FORMAT_DESCRIPTION_EVENT, &format("8.4.6"), true, 0),
+                frame(kind, &vec![0; size], true, 0),
+            ]);
+            let mut reader = BinlogFile::<_, Minimal>::new(&bytes[..], Default::default()).unwrap();
+            reader.next_event().unwrap();
+            let result = reader.next_event();
+            if size < 25 {
+                assert!(matches!(result, Err(Error::Truncated { .. })));
+            } else if kind == GTID_EVENT {
+                assert!(matches!(result, Err(Error::Invalid(_))));
+            } else {
+                assert!(
+                    matches!(result.unwrap().unwrap().event,EventData::AnonymousGtid(g) if g.gno==0)
+                );
+            }
+        }
+    }
+}

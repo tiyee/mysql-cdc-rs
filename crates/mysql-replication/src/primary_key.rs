@@ -7,7 +7,7 @@ type KeyColumn = (String, String, Option<String>, Option<u32>, Option<u32>);
 
 /// Checks selected tables before replication starts, without modifying the server.
 ///
-/// Each table must have one primary-key column: an integer, exact DECIMAL, or
+/// Each PRIMARY KEY component must be an integer, exact DECIMAL, or
 /// CHAR/VARCHAR using utf8, utf8mb3, utf8mb4, ascii or latin1. A UNIQUE index is
 /// not a substitute for a PRIMARY KEY. Names are matched exactly.
 pub fn validate_primary_keys<'a>(
@@ -41,12 +41,18 @@ pub fn validate_primary_keys<'a>(
 }
 
 fn validate_columns(schema: &str, table: &str, columns: &[KeyColumn]) -> Result<()> {
-    let [column] = columns else {
+    if columns.is_empty() {
         return Err(Error::Unsupported(format!(
-            "{schema}.{table} requires exactly one primary-key column; found {}",
-            columns.len()
+            "{schema}.{table} requires a primary key"
         )));
-    };
+    }
+    for column in columns {
+        validate_column(schema, table, column)?;
+    }
+    Ok(())
+}
+
+fn validate_column(schema: &str, table: &str, column: &KeyColumn) -> Result<()> {
     let (name, data_type, charset, precision, scale) = column;
     match data_type.as_str() {
         "tinyint" | "smallint" | "mediumint" | "int" | "bigint" => Ok(()),
@@ -81,12 +87,17 @@ mod tests {
     }
 
     #[test]
-    fn rejects_missing_and_composite_primary_keys() {
-        for columns in [vec![], vec![column("int"), column("varchar")]] {
-            let error = validate_columns("app", "users", &columns).unwrap_err();
-            assert!(matches!(error, Error::Unsupported(message)
-                if message == format!("app.users requires exactly one primary-key column; found {}", columns.len())));
-        }
+    fn requires_a_key_and_checks_every_component() {
+        assert!(matches!(validate_columns("app", "users", &[]),
+            Err(Error::Unsupported(message)) if message == "app.users requires a primary key"));
+        let mut part = column("bigint");
+        part.0 = "tenant".into();
+        validate_columns("app", "users", &[column("int"), part.clone()]).unwrap();
+        part.1 = "float".into();
+        assert!(
+            matches!(validate_columns("app", "users", &[column("int"), part]),
+            Err(Error::Unsupported(message)) if message.contains("app.users.tenant: primary-key type float"))
+        );
     }
 
     #[test]

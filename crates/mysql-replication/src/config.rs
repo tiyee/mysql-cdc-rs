@@ -74,7 +74,7 @@ fn connect_timeout_secs() -> u64 {
 }
 
 fn read_timeout_secs() -> u64 {
-    90
+    stream::DEFAULT_READ_TIMEOUT.as_secs()
 }
 
 impl Config {

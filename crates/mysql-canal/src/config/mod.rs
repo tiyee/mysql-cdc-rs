@@ -122,20 +122,7 @@ impl AppConfig {
             if entry.id.is_empty() || !ids.insert(&entry.id) {
                 return Err(Error::Schema("empty/duplicate source id".into()));
             }
-            // Canonicalize the parent even for checkpoints not yet created.
-            let path = &entry.config.state_file;
-            let key = if path.exists() {
-                std::fs::canonicalize(path)?
-            } else {
-                let parent = path
-                    .parent()
-                    .filter(|p| !p.as_os_str().is_empty())
-                    .unwrap_or_else(|| Path::new("."));
-                std::fs::canonicalize(parent)?.join(
-                    path.file_name()
-                        .ok_or_else(|| Error::Schema("state_file requires filename".into()))?,
-                )
-            };
+            let key = crate::engine::checkpoint::resolve_state_path(&entry.config.state_file)?;
             if !states.insert(key) {
                 return Err(Error::Schema(
                     "sources must use different state files".into(),

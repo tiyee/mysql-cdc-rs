@@ -20,7 +20,9 @@ mysql-cdc-rs ──────────> mysql-canal + mysql-replication
 | [pikachu](crates/pikachu/README.zh-CN.md) | `pikachu-cdc` | 基于 Canal 的 CLI 产品，默认输出 JSON Lines |
 | [mysql-cdc-rs](crates/mysql-cdc/README.zh-CN.md) | Rust 统一入口 | 统一库入口，重导出两个底层库 |
 
-四个包当前清单版本均为 **2.2.1**，需要 Rust **1.89+**。实库矩阵覆盖 Oracle MySQL 5.7、8.0 历史系列，8.4、9.7 LTS 系列，以及 26.10 Innovation 系列。每个 LTS 系列都测试首版和系列镜像当前提供的补丁版。内置适配器还可识别 8.1–8.3 和 9.0。详见[测试指南](docs/testing.zh-CN.md)。
+升级到 3.0 时，穷举匹配 `PrimaryKey` 的 Rust 代码需要处理 `Composite` 分支。单列主键的 JSON 保持不变，已有单列主键检查点可继续使用。详见 [API 迁移说明](docs/event-api.zh-CN.md#30-联合主键迁移)。
+
+四个包当前清单版本均为 **3.0.0**，需要 Rust **1.89+**。实库矩阵覆盖 Oracle MySQL 5.7、8.0 历史系列，8.4、9.7 LTS 系列，以及 26.10 Innovation 系列。每个 LTS 系列都测试首版和系列镜像当前提供的补丁版。内置适配器还可识别 8.1–8.3 和 9.0。详见[测试指南](docs/testing.zh-CN.md)。
 
 ## CLI 使用示例
 
@@ -66,6 +68,12 @@ Pikachu 必须包含 `mysql-canal`，每个 Canal 来源必须包含 `mysql-repl
 | `pikachu-cdc replay local-state.json /path/to/binlog.000001` | 按历史 schema 回放单个文件，不修改 state |
 
 按来源启用列改名和表尾新增 INT 列，可执行 `pikachu-cdc run cdc.toml --track-ddl local`，或在 Rust 中调用 `canal.track_ddl("local")?`。检查点按 binlog 文件和位点保存历史表结构。见[支持的 ALTER 语法和回放参数](docs/configuration.zh-CN.md#ddl-tracking)。
+
+连续消费可通过 `--reconnect-attempts local=5` 为来源 local 启用有界断线恢复。Rust 调用 `canal.set_reconnect_attempts("local", 5)?`。默认次数为 0。遇到 DDL 或 QUERY 解码失败时，stderr 给出来源、事件结束位点及最后检查点。FULL 缺列错误列出库表、操作和各不完整镜像缺失的列。
+
+`check` 校验连接、服务器设置、InnoDB 引擎、完整表结构和主键。`run --once` 读到当前流结束后检查事务边界，不能与 `--reconnect-attempts` 同用。
+
+读取超时默认为 90 秒，心跳周期为读取超时的一半，最长 30 秒。检查点链接在启动时解析，改指后需重启。损坏的检查点不会被自动覆盖。
 
 ## 一次更新会得到什么
 
@@ -123,7 +131,7 @@ MINIMAL 模式下，这条变更通知表示“哪条记录被修改、日志记
 
 ```toml
 [dependencies]
-mysql-cdc-rs = { version = "2.2.1", path = "/path/to/mysql-cdc-rs/crates/mysql-cdc" }
+mysql-cdc-rs = { version = "3.0.0", path = "/path/to/mysql-cdc-rs/crates/mysql-cdc" }
 ```
 
 ```rust,no_run
@@ -166,7 +174,7 @@ fn main() -> Result<()> {
 - 首次启动从当前提交位点开始，不做全量快照；后续使用检查点保存的历史 schema 恢复。
 - COMMIT 后交付完整事务，回滚丢弃。所有处理器成功后才保存检查点，故障可能导致重放，消费方须幂等。
 - InnoDB 应用可以设置、释放和回滚到保存点。MySQL 通常会在提交前从 binlog 中移除已撤销的行。若 binlog 中出现显式 `ROLLBACK TO`（例如事务还写入了非事务表），CDC 在该语句处停止，保留上次确认的检查点。
-- 支持单列整数、精确 DECIMAL 及受支持字符集的 CHAR/VARCHAR 主键。未启用跟踪或不支持的 DDL、未知布局和不支持的数据会报错停止。
+- 单列和联合主键都支持整数、精确 DECIMAL 及受支持字符集的 CHAR/VARCHAR。联合主键按 PRIMARY KEY 声明顺序列出列名、类型和值，见 [JSON 示例](docs/events.zh-CN.md#联合主键)。未启用跟踪或不支持的 DDL、未知布局和不支持的数据会报错停止。
 - 每个来源独立维护连接和检查点，跨来源没有全局顺序。
 
 ## 文档

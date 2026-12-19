@@ -3,6 +3,7 @@ mod canal;
 pub mod checkpoint;
 mod ddl;
 pub mod processor;
+mod reconnect;
 pub mod replay;
 pub mod runtime;
 pub mod transaction;

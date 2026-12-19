@@ -8,7 +8,7 @@ pub trait CdcImageMode: mysql_replication::BinlogMode {
     fn validate_image(
         operation: Operation,
         count: usize,
-        before_has_key: bool,
+        before_is_key: bool,
         before: usize,
         after: usize,
     ) -> Result<()>;
@@ -18,11 +18,11 @@ impl CdcImageMode for Minimal {
     fn validate_image(
         operation: Operation,
         _: usize,
-        before_has_key: bool,
-        before: usize,
+        before_is_key: bool,
+        _: usize,
         _: usize,
     ) -> Result<()> {
-        if operation != Operation::Insert && (before != 1 || !before_has_key) {
+        if operation != Operation::Insert && !before_is_key {
             return Err(Error::Unsupported(
                 "expected MINIMAL before image containing only the primary key".into(),
             ));

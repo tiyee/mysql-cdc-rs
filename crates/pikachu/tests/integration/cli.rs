@@ -82,6 +82,34 @@ fn offline_cli_replays_from_snapshot_boundary_and_rejects_truncation() {
             .position,
         snapshot.position
     );
+    let saved = fs::read(&state_path).unwrap();
+    for (ty, body, reason) in [
+        (GTID_EVENT, vec![], "truncated input"),
+        (QUERY_EVENT, query("BEGIN"), "has no TABLE_MAP"),
+    ] {
+        let mut malformed = bytes.clone();
+        append(&mut malformed, ty, &body);
+        if ty == GTID_EVENT {
+            append(&mut malformed, QUERY_EVENT, &query("BEGIN"));
+            append(
+                &mut malformed,
+                TABLE_MAP_EVENT,
+                &table_map(1, &basic(), &[3, 15, 3], &[100, 0]),
+            );
+        }
+        append(
+            &mut malformed,
+            DELETE_ROWS_EVENT,
+            &rows(1, DELETE_ROWS_EVENT, 3, &[1], &[], &[0, 2, 0, 0, 0]),
+        );
+        append(&mut malformed, XID_EVENT, &[0; 8]);
+        fs::write(&binlog_path, malformed).unwrap();
+        let rejected = execute();
+        assert!(!rejected.status.success());
+        assert!(String::from_utf8_lossy(&rejected.stderr).contains(reason));
+        assert_eq!(rejected.stdout, result.stdout);
+        assert_eq!(fs::read(&state_path).unwrap(), saved);
+    }
     let mut evolved = bytes.clone();
     append(
         &mut evolved,
@@ -107,6 +135,39 @@ fn offline_cli_replays_from_snapshot_boundary_and_rejects_truncation() {
     assert_eq!(tracked.stdout, result.stdout);
     assert_eq!(fs::read(&state_path).unwrap(), saved_bytes);
 
+    let ascii = query("ALTER TABLE app.users DROP age");
+    // Q_CHARSET_CODE followed by latin1 client, connection and server collations.
+    let mut latin1 = vec![0; 13];
+    latin1[11] = 7;
+    latin1.extend([4, 8, 0, 8, 0, 8, 0, 0]);
+    latin1.extend_from_slice(b"ALTER TABLE app.users COMMENT='caf\xe9'");
+    for (body, reason) in [
+        (ascii, "ALTER TABLE app.users DROP age"),
+        (latin1, "invalid utf-8 sequence"),
+    ] {
+        let mut with_ddl = bytes.clone();
+        append(&mut with_ddl, QUERY_EVENT, &body);
+        fs::write(&binlog_path, &with_ddl).unwrap();
+        let ddl = execute();
+        assert!(!ddl.status.success());
+        let stderr = String::from_utf8_lossy(&ddl.stderr);
+        let coordinates = format!(
+            "source east statement at event end {}:{}, last checkpoint {}:{}",
+            snapshot.file,
+            with_ddl.len(),
+            snapshot.file,
+            snapshot.position
+        );
+        assert!(stderr.contains(&coordinates), "{stderr}");
+        assert!(stderr.contains(reason), "{stderr}");
+        assert_eq!(ddl.stdout, result.stdout);
+        assert_eq!(
+            mysql_canal::engine::checkpoint::State::read(&state_path)
+                .unwrap()
+                .position,
+            snapshot.position
+        );
+    }
     fs::write(&binlog_path, &bytes).unwrap();
     for field in ["source_id", "source_plugin"] {
         let mut invalid = serde_json::to_value(&snapshot).unwrap();
@@ -117,7 +178,7 @@ fn offline_cli_replays_from_snapshot_boundary_and_rejects_truncation() {
         assert!(result.stdout.is_empty());
         assert!(String::from_utf8_lossy(&result.stderr).contains(field));
     }
-    snapshot.save(&state_path).unwrap();
+    fs::write(&state_path, saved).unwrap();
     fs::write(&binlog_path, &bytes[..bytes.len() - 1]).unwrap();
     let result = execute();
     assert!(!result.status.success());
@@ -251,6 +312,36 @@ fn online_cli_rejects_invalid_source_overrides_before_connecting() {
         ),
         ("check", vec!["--row-image", "full"], "requires SOURCE_ID"),
         ("run", vec!["--row-image"], "requires SOURCE_ID"),
+        (
+            "run",
+            vec!["--reconnect-attempts", "unknown=1"],
+            "unknown reconnect source",
+        ),
+        (
+            "run",
+            vec!["--reconnect-attempts", "east=-1"],
+            "nonnegative integer",
+        ),
+        (
+            "run",
+            vec!["--once", "--reconnect-attempts", "east=3"],
+            "requires continuous run",
+        ),
+        (
+            "run",
+            vec![
+                "--reconnect-attempts",
+                "east=1",
+                "--reconnect-attempts",
+                "east=2",
+            ],
+            "duplicate reconnect",
+        ),
+        (
+            "init",
+            vec!["--reconnect-attempts", "east=1"],
+            "unexpected option",
+        ),
         ("check", vec!["--once"], "unexpected option"),
         ("run", vec!["--once", "--once"], "unexpected option"),
     ] {

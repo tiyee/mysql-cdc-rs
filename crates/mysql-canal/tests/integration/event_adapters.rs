@@ -435,3 +435,57 @@ fn structural_parser_rejects_truncation_and_incompatible_fde_lengths() {
         assert!(MysqlEventParser::from_format(&FormatDescription::parse(&bad).unwrap()).is_err());
     }
 }
+
+#[test]
+fn group_start_requires_valid_gtid_body_for_each_layout() {
+    use mysql_canal::protocol::mysql::version::{EventAction, classify_mysql_event};
+    fn classify(kind: u8, data: &[u8]) -> Result<EventAction<'_>> {
+        classify_mysql_event(EventView {
+            event_type: kind,
+            flags: 0,
+            log_pos: 150,
+            data,
+        })
+    }
+    for kind in [GTID_EVENT, ANONYMOUS_GTID_EVENT, GTID_TAGGED_LOG_EVENT] {
+        assert!(matches!(classify(kind, &[]), Err(Error::Truncated { .. })));
+    }
+    for kind in [GTID_EVENT, ANONYMOUS_GTID_EVENT] {
+        assert!(matches!(
+            classify(kind, &[0; 24]),
+            Err(Error::Truncated { .. })
+        ));
+    }
+    let mut fixed = [0; 25];
+    assert_eq!(
+        classify(ANONYMOUS_GTID_EVENT, &fixed).unwrap(),
+        EventAction::GroupStart
+    );
+    assert!(matches!(
+        classify(GTID_EVENT, &fixed),
+        Err(Error::Invalid(_))
+    ));
+    fixed[17] = 1;
+    assert_eq!(
+        classify(GTID_EVENT, &fixed).unwrap(),
+        EventAction::GroupStart
+    );
+    // Serialization version, total size, required fields, SID, GNO and tag.
+    let mut tagged = vec![2, 54, 6, 2];
+    tagged.extend([2; 16]);
+    tagged.extend([4, 28, 6, 6, b't', b'a', b'g']);
+    assert_eq!(
+        classify(GTID_TAGGED_LOG_EVENT, &tagged).unwrap(),
+        EventAction::GroupStart
+    );
+    tagged[24] = b'!';
+    assert!(matches!(
+        classify(GTID_TAGGED_LOG_EVENT, &tagged),
+        Err(Error::Invalid(_))
+    ));
+    tagged.pop();
+    assert!(matches!(
+        classify(GTID_TAGGED_LOG_EVENT, &tagged),
+        Err(Error::Invalid(_))
+    ));
+}

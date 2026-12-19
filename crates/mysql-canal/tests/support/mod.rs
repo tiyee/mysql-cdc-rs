@@ -23,6 +23,7 @@ pub fn basic() -> TableMeta {
     name.charset = Some("utf8mb4".into());
     name.octet_length = Some(100);
     TableMeta {
+        primary_key_order: vec![],
         schema: "app".into(),
         table: "users".into(),
         columns: vec![pk, name, column("age", "int", false)],
@@ -188,4 +189,19 @@ pub fn with_fields(
     }
     change["fields"] = fields.into();
     change
+}
+
+pub fn composite() -> TableMeta {
+    let mut table = basic();
+    table.columns[1].primary_key = true;
+    table.columns[1].nullable = false;
+    table.primary_key_order = vec![1, 0];
+    table
+}
+
+pub fn composite_pk(name: &str, id: i32) -> serde_json::Value {
+    serde_json::json!({"type":"composite","value":[
+        {"name":"name","type":"text","value":name},
+        {"name":"id","type":"signed","value":id}
+    ]})
 }

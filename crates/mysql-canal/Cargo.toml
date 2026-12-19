@@ -1,6 +1,6 @@
 [package]
 name = "mysql-canal"
-version = "2.2.1"
+version = "3.0.0"
 edition = "2024"
 rust-version = "1.89"
 description = "MySQL CDC conversion and committed transactions over mysql-replication"
@@ -14,7 +14,7 @@ include = ["/src/**", "/examples/**", "/benches/**", "/tests/**", "/README.md", 
 autotests = false
 
 [dependencies]
-mysql-replication = { path = "../mysql-replication", version = "=2.2.1" }
+mysql-replication = { path = "../mysql-replication", version = "=3.0.0" }
 mysql = { version = "28", default-features = false, features = ["minimal-rust", "binlog", "rustls-tls-ring"] }
 serde = { version = "1", features = ["derive", "rc"] }
 serde_json = "1"
@@ -62,3 +62,15 @@ path = "tests/integration/converter.rs"
 [[test]]
 name = "replay"
 path = "tests/integration/replay.rs"
+
+[[test]]
+name = "mysql_heartbeat"
+path = "tests/integration/mysql_heartbeat.rs"
+
+[[test]]
+name = "mysql_startup"
+path = "tests/integration/mysql_startup.rs"
+
+[[bench]]
+name = "checkpoint"
+harness = false

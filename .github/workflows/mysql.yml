@@ -47,6 +47,9 @@ jobs:
           key: ${{ matrix.database.image }}-${{ matrix.row_image }}
       - name: Compile all three layers before starting MySQL
         run: cargo test -p mysql-replication -p mysql-canal -p pikachu --test mysql_live --locked --no-run
+      - name: Compile the dedicated idle subscription test
+        if: matrix.database.image == 'mysql:8.4' && matrix.row_image == 'minimal'
+        run: cargo test -p mysql-canal --test mysql_heartbeat --locked --no-run
       - run: docker compose -f tests/infra/compose.yaml up -d --wait --wait-timeout 180
       - name: Verify replication settings, typed images and borrowed network views
         run: cargo test -p mysql-replication --test mysql_live --locked -- --ignored --nocapture --test-threads=1
@@ -55,6 +58,9 @@ jobs:
         run: cargo test -p mysql-canal --test mysql_live --locked -- --ignored --nocapture --test-threads=1
       - name: Verify online CLI output, recovery and startup failures
         run: cargo test -p pikachu --test mysql_live --locked -- --ignored --nocapture --test-threads=1
+      - name: Verify heartbeats with a short read timeout
+        if: matrix.database.image == 'mysql:8.4' && matrix.row_image == 'minimal'
+        run: cargo test -p mysql-canal --test mysql_heartbeat --locked -- --ignored --nocapture --test-threads=1
       - if: always()
         run: docker compose -f tests/infra/compose.yaml logs --no-color
       - if: always()

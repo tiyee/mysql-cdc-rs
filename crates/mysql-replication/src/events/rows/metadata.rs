@@ -13,6 +13,8 @@ pub struct ColumnInfo {
     pub unsigned: Option<bool>,
     pub collation_id: Option<u32>,
     pub primary_key: Option<bool>,
+    /// Zero-based position in the optional PRIMARY KEY list, when present.
+    pub primary_key_position: Option<usize>,
     /// Character prefix length; zero means the entire key column.
     pub primary_key_prefix: Option<usize>,
 }
@@ -41,6 +43,7 @@ impl TableDefinition {
                 unsigned: None,
                 collation_id: None,
                 primary_key: None,
+                primary_key_position: None,
                 primary_key_prefix: None,
             })
             .collect();
@@ -105,6 +108,7 @@ impl TableDefinition {
                     for column in &mut columns {
                         column.primary_key = Some(false);
                     }
+                    let mut position = 0;
                     while !value.remaining().is_empty() {
                         let index = value.lenenc()?;
                         let column = columns.get_mut(index).ok_or_else(|| {
@@ -114,6 +118,8 @@ impl TableDefinition {
                             return Err(invalid("duplicate TABLE_MAP primary-key index"));
                         }
                         column.primary_key = Some(true);
+                        column.primary_key_position = Some(position);
+                        position += 1;
                         column.primary_key_prefix =
                             Some(if x == Tag::PRIMARY_KEY_WITH_PREFIX as u8 {
                                 value.lenenc()?

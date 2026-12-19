@@ -6,8 +6,26 @@ use std::{
     collections::BTreeSet,
     fs::{File, OpenOptions},
     io::Write,
-    path::Path,
+    path::{Path, PathBuf},
 };
+
+/// Follow existing aliases, but never replace a dangling link with a new checkpoint.
+pub(crate) fn resolve_state_path(path: &Path) -> Result<PathBuf> {
+    match std::fs::symlink_metadata(path) {
+        Ok(_) => Ok(path.canonicalize()?),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            let name = path
+                .file_name()
+                .ok_or_else(|| Error::Schema("state_file requires filename".into()))?;
+            let parent = path
+                .parent()
+                .filter(|p| !p.as_os_str().is_empty())
+                .unwrap_or_else(|| Path::new("."));
+            Ok(parent.canonicalize()?.join(name))
+        }
+        Err(e) => Err(e.into()),
+    }
+}
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -78,21 +96,22 @@ impl State {
         }
         Ok(())
     }
-    /// Atomic replacement; fsync the contents and parent directory before returning.
+    /// Validate existing data before replacing the resolved target atomically.
+    /// An error syncing the parent directory can occur after replacement. Always
+    /// re-read the durable checkpoint before resuming after a persistence error.
     pub fn save(&self, path: &Path) -> Result<()> {
-        if path.try_exists()? {
-            let input = std::io::BufReader::new(File::open(path)?);
-            match serde_json::from_reader::<_, HistoryFile>(input) {
-                Ok(existing) => {
-                    validate_history(&existing.checkpoint, &existing.schema_history)?;
-                    validate_history(self, &existing.schema_history)?;
-                    return save_checkpoint(path, self, &existing.schema_history);
-                }
-                Err(error) if error.is_io() => return Err(error.into()),
-                Err(_) => {}
+        self.validate()?;
+        let path = resolve_state_path(path)?;
+        let history = if path.try_exists()? {
+            let (_, history) = read_checkpoint(&path)?;
+            if !history.is_empty() {
+                validate_history(self, &history)?;
             }
-        }
-        save_checkpoint(path, self, &[])
+            history
+        } else {
+            Vec::new()
+        };
+        save_checkpoint(&path, self, &history)
     }
 }
 
@@ -159,6 +178,17 @@ fn validate_history(checkpoint: &State, schema_history: &[State]) -> Result<()> 
 }
 
 pub(super) fn save_checkpoint(path: &Path, state: &State, history: &[State]) -> Result<()> {
+    write_checkpoint(path, state, history, |parent| {
+        File::open(parent)?.sync_all()
+    })
+}
+
+fn write_checkpoint(
+    path: &Path,
+    state: &State,
+    history: &[State],
+    sync_parent: impl FnOnce(&Path) -> std::io::Result<()>,
+) -> Result<()> {
     #[derive(Serialize)]
     struct WithHistory<'a> {
         checkpoint: &'a State,
@@ -189,7 +219,7 @@ pub(super) fn save_checkpoint(path: &Path, state: &State, history: &[State]) -> 
         if history.is_empty() {
             serde_json::to_writer_pretty(&mut file, state)?;
         } else {
-            serde_json::to_writer_pretty(
+            serde_json::to_writer(
                 &mut file,
                 &WithHistory {
                     checkpoint: state,
@@ -208,12 +238,11 @@ pub(super) fn save_checkpoint(path: &Path, state: &State, history: &[State]) -> 
         let _ = std::fs::remove_file(&temporary);
         return Err(error);
     }
-    File::open(
+    sync_parent(
         path.parent()
             .filter(|p| !p.as_os_str().is_empty())
             .unwrap_or_else(|| Path::new(".")),
-    )?
-    .sync_all()?;
+    )?;
     Ok(())
 }
 
@@ -222,7 +251,7 @@ pub struct StateLock {
 }
 impl StateLock {
     pub fn acquire(path: &Path) -> Result<Self> {
-        let mut lock_path = path.as_os_str().to_owned();
+        let mut lock_path = resolve_state_path(path)?.into_os_string();
         lock_path.push(".lock");
         let file = OpenOptions::new()
             .read(true)
@@ -232,5 +261,35 @@ impl StateLock {
             .open(lock_path)?;
         file.try_lock_exclusive()?;
         Ok(Self { _file: file })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn directory_sync_failure_is_reported_after_atomic_replacement() {
+        let path =
+            std::env::temp_dir().join(format!("mysql-canal-sync-{}.json", std::process::id()));
+        let state = State {
+            version: 1,
+            source_uuid: "test".into(),
+            source_id: "east".into(),
+            source_plugin: "mysql".into(),
+            file: "binlog.000001".into(),
+            position: 100,
+            tables: Vec::new(),
+        };
+        std::fs::write(&path, b"old").unwrap();
+        let error = write_checkpoint(&path, &state, &[], |parent| {
+            assert_eq!(parent, path.parent().unwrap());
+            Err(std::io::Error::other("directory sync failed"))
+        })
+        .unwrap_err();
+        assert!(matches!(error,Error::Io(e) if e.to_string()=="directory sync failed"));
+        let stored: State = serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+        assert_eq!(stored, state);
+        std::fs::remove_file(path).unwrap();
     }
 }

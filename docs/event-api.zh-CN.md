@@ -107,6 +107,7 @@ Rust 类型名为 `BinlogEvent<'a, M>`。`Event<'a>` 是不含字段的共用、
 | `unsigned` | `Option<bool>` | 日志记录的数字符号属性；`None` 表示未知 |
 | `collation_id` | `Option<u32>` | 日志记录的字符排序规则 ID |
 | `primary_key` | `Option<bool>` | 日志记录的主键成员关系；缺失主键元数据时保持未知 |
+| `primary_key_position` | `Option<usize>` | 可选主键元数据提供的声明位置，从零开始 |
 | `primary_key_prefix` | `Option<usize>` | 字符前缀长度；零表示使用整个主键列 |
 
 `Field<'meta, 'event>` 包含 `column: &'meta ColumnInfo` 和 `value: RowValue<'event>`。事件和镜像通过 `Arc` 共享定义，行值借用事件字节。元数据借用不能超过镜像生命周期，字段值借用不能超过事件缓冲区生命周期。`into_owned()` 保存一份原始缓冲区及共享 TABLE_MAP 计划，`view()` 无需查询服务器或构造自引用即可重建借用字段，并保留实际 checksum。
@@ -249,7 +250,7 @@ cargo run -p mysql-replication --example decode_rows -- /path/to/binlog.000001 -
 | `changed` | `&'a Arc<[u16]>` | `Arc<[u16]>` | 按表顺序排列、共享的绝对列索引 |
 | `fields` | `RowOperation<FieldImage<'a>>` | `RowOperation<OwnedFieldImage>` | 日志 before/after 值及历史列定义 |
 
-`PrimaryKey` 变体为 `Signed(i64)`、`Unsigned(u64)`、`Text(Cow<'a, str>)` 和 `Decimal(String)`。DECIMAL 不经过浮点转换。`OwnedChange::changed_names()` 通过 `table` 将索引映射为字段名。
+单列 `PrimaryKey` 变体为 `Signed(i64)`、`Unsigned(u64)`、`Text(Cow<'a, str>)` 和 `Decimal(String)`。DECIMAL 不经过浮点转换。`OwnedChange::changed_names()` 通过 `table` 将索引映射为字段名。
 
 | `CommittedTransaction<'a>` 字段 | 类型 | 含义 |
 | --- | --- | --- |
@@ -266,6 +267,14 @@ MINIMAL 与 FULL 使用相同的通用类型和字段。MINIMAL 仅提供已记�
 JSON 输出、数据类型支持及提交和失败行为见[事件说明](events.zh-CN.md)。
 
 TABLE_MAP 提供整数符号或主键成员属性时，Canal 在接受映射前将其与历史 SQL schema 核对；冲突返回 `Error::Schema`，发生在行回调和检查点确认之前。缺失可选属性保持未知，不覆盖保存的 schema。
+
+### 3.0 联合主键迁移
+
+穷举匹配时增加 `PrimaryKey::Composite(Vec<KeyPart<'a>>)` 分支。每项包含共享历史列名（`Arc<str>`）和标量 `KeyValue`（`Signed`、`Unsigned`、`Text` 或 `Decimal`）。UTF-8 文本保持借用，跨事件持有时才复制。新旧主键都计入事务预算。
+
+自定义来源按 PRIMARY KEY 声明顺序设置 `TableMeta.primary_key_order`，填写从零开始的表列索引，例如 `vec![2, 0]`，同时把对应列标为主键且非空。只有唯一的单列主键可以使用空向量。`TableMeta::validate()` 现在返回 `Result<Vec<u16>>`。旧单键快照可以省略顺序。联合键的顺序必须完整、不重复，并且与历史键列标记一致。若 TABLE_MAP 提供顺序，Canal 也会核对。
+
+`Rows::next_with_projection(before, after, capture)` 在校验行的同时单次遍历已记录字段。回调接收对应镜像的累积结果、绝对列索引和借用值。缺列跳过回调，SQL NULL 对应 `RowValue::Null`。校验失败时丢弃部分结果。单列读取仍可用 `next_with_column`。
 
 ### 读取 Canal 字段
 
@@ -344,7 +353,9 @@ fn main() -> Result<()> {
     let mut conn = connect(&connection)?;
     validate_primary_keys(&mut conn, [("app", "users"), ("app", "orders")])?;
     let config = ReplicationConfig::new(123, "binlog.000001", 4);
-    let mut stream = ReplicationConnection::from_connection(conn, config)?;
+    let mut stream = ReplicationConnection::from_connection_with_read_timeout(
+        conn, config, connection.read_timeout,
+    )?;
     while let Some(view) = stream.next_view()? {
         // Borrowed body: no second raw-frame copy or row-value decoding.
         println!("{} {}", view.header.event_type, view.body.len());
@@ -355,7 +366,7 @@ fn main() -> Result<()> {
 
 连接配置支持凭据环境变量、TLS CA 和超时；复制配置支持 server ID、file/position、阻塞模式、上游行镜像要求及解析选项。行镜像要求只校验，不修改服务器全局设置。MySQL 发送已经存在的 binlog 字节，复制协议不支持按列裁剪网络传输。
 
-`primary_key::validate_primary_keys(&mut conn, tables)` 在调用方构造传输前按需执行 INFORMATION_SCHEMA 预检。选中表需要支持的单列 PRIMARY KEY；缺失/联合主键及不支持的类型或字符集明确报错。表列表只控制预检，不过滤事件；原始传输和行解码本身不要求主键。Canal 自行负责其启动可用性检查。
+`primary_key::validate_primary_keys(&mut conn, tables)` 在调用方构造传输前按需执行 INFORMATION_SCHEMA 预检。选中表必须有 PRIMARY KEY，每个分量的类型和字符集都须受支持。表列表只控制预检，不过滤事件；原始传输和行解码本身不要求主键。Canal 自行负责其启动可用性检查。
 
 - `next_event()` 返回具体协议事件和完整原始字节。
 - `next_frame()` 校验长度/checksum，保留原始字节，事件体留给自定义适配器。
@@ -363,6 +374,8 @@ fn main() -> Result<()> {
 - `ParserConfig { decode_gtids: false, decode_previous_gtids: false }` 将相关事件体保留为原始字节。
 - 类型化 parser 在事件阶段绑定 TABLE_MAP 并校验位图，字段值保持借用，在迭代时校验。
 - `TableMapEvent::columns()` 提供 wire 元数据；类型化 parser 在返回 TABLE_MAP 前编译列定义。
+
+连接时按读取超时的一半设置心跳，最长 30 秒。默认读取超时为 90 秒。`ReplicationConnection` 和 `ReplicationStream<M>` 的 `from_connection` 沿用 30 秒心跳。自行建立连接时，使用 `from_connection_with_read_timeout(conn, config, timeout)` 传入已设置的 socket 读取超时。此调用只设置心跳，不修改 socket。
 
 ## 协议与传输边界
 
@@ -373,6 +386,10 @@ fn main() -> Result<()> {
 默认解析器将带标签的 PREVIOUS_GTIDS 集合表示为 `EventData::TaggedPreviousGtids`。其 `sids()` 迭代器借用每个 UUID、可选标签及区间字节。普通集合沿用 `PreviousGtids`。
 
 ## 错误边界
+
+直接使用 `Processor` 时，事务或 GTID 组内处理出错、回调失败或检查点保存失败后，重新读取磁盘检查点并新建处理器。原实例的 `process`、`process_binlog` 和 `finish` 会拒绝继续。空闲且没有打开的 GTID 组时，若仅格式描述解析失败，可以重新提供有效的格式描述。在线消费遇到协议错误会停止。
+
+内置 MySQL 适配器先校验普通、匿名和带标签的 GTID，再开启事务组。只有匿名 GTID 允许 GNO 为 0。提交和回滚前检查结束位点非零且前进，并在事务边界清除选中表和过滤表的 ID 映射。BLOB 和 TEXT 在 TABLE_MAP 阶段按 TINY、普通、MEDIUM、LONG 分别校验 1、2、3、4 字节长度前缀。
 
 | Canal 错误 | 触发条件 |
 | --- | --- |

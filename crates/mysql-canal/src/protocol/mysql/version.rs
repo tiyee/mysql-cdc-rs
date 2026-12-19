@@ -298,6 +298,16 @@ pub fn classify_mysql_event(event: EventView<'_>) -> Result<EventAction<'_>> {
             EventAction::Commit
         }
         event::GTID_EVENT | event::ANONYMOUS_GTID_EVENT | event::GTID_TAGGED_LOG_EVENT => {
+            use mysql_replication::events::{Event, GtidEvent, TaggedGtidEvent};
+            if event.event_type == event::GTID_TAGGED_LOG_EVENT {
+                TaggedGtidEvent::default().decode(event.data)?;
+            } else {
+                let mut gtid = GtidEvent::default();
+                gtid.decode(event.data)?;
+                if event.event_type == event::GTID_EVENT && gtid.gno == 0 {
+                    return Err(invalid("GTID GNO must be positive"));
+                }
+            }
             EventAction::GroupStart
         }
         event::STOP_EVENT

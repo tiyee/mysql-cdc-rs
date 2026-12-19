@@ -101,14 +101,34 @@ impl Fixture {
         before_note: Option<&str>,
         after_note: Option<&str>,
     ) -> Value {
-        let changed = if row_image_mode() == RowImageMode::Full && operation != "delete" {
-            &["id", "note"]
-        } else {
-            changed
-        };
+        self.expected_row(
+            operation,
+            json!({"type":"signed", "value":id}),
+            changed,
+            json!({"id":id,"note":before_note}),
+            json!({"id":id,"note":after_note}),
+        )
+    }
+
+    fn expected_row(
+        &self,
+        operation: &str,
+        pk: Value,
+        changed: &[&str],
+        before_row: Value,
+        after_row: Value,
+    ) -> Value {
         let state = State::read(&self.state).unwrap();
         let meta = &state.tables[0];
-        let image = |note: Option<&str>, before: bool| {
+        let changed = if row_image_mode() == RowImageMode::Full && operation != "delete" {
+            meta.columns
+                .iter()
+                .map(|c| c.name.as_str())
+                .collect::<Vec<_>>()
+        } else {
+            changed.to_vec()
+        };
+        let image = |row: Value, before: bool| {
             Value::Array(
                 meta.columns
                     .iter()
@@ -123,11 +143,7 @@ impl Fixture {
                         }
                     })
                     .map(|(index, col)| {
-                        let value = if col.primary_key {
-                            json!(id)
-                        } else {
-                            json!(note)
-                        };
+                        let value = row.get(&col.name).unwrap();
                         json!({"index": index, "column": col, "value": value})
                     })
                     .collect(),
@@ -135,12 +151,12 @@ impl Fixture {
         };
         let mut fields = serde_json::Map::new();
         if operation != "insert" {
-            fields.insert("before".into(), image(before_note, true));
+            fields.insert("before".into(), image(before_row, true));
         }
         if operation != "delete" {
-            fields.insert("after".into(), image(after_note, false));
+            fields.insert("after".into(), image(after_row, false));
         }
-        json!({"source":"cli-live", "schema":self.schema, "table":"items", "operation":operation, "pk":{"type":"signed", "value":id}, "changed":changed, "fields": fields})
+        json!({"source":"cli-live", "schema":self.schema, "table":"items", "operation":operation, "pk":pk, "changed":changed, "fields": fields})
     }
 }
 impl Drop for Fixture {
@@ -251,10 +267,7 @@ fn mysql_cli_checks_initializes_consumes_resumes_and_stops_at_ddl() {
 #[ignore = "requires dedicated MySQL; run with --ignored --test-threads=1"]
 fn mysql_cli_primary_key_errors_preserve_fresh_and_existing_state() {
     for (alter, reason) in [
-        (
-            "DROP PRIMARY KEY",
-            "requires exactly one primary-key column; found 0",
-        ),
+        ("DROP PRIMARY KEY", "requires a primary key"),
         ("MODIFY id BINARY(4) NOT NULL", "primary-key type binary"),
     ] {
         let mut fixture = Fixture::new();
@@ -368,4 +381,39 @@ fn mysql_cli_source_override_controls_preflight_and_decoder() {
             fixture.expected("update", 1, &["note"], Some("old"), None)
         ]
     );
+}
+
+#[test]
+#[ignore = "requires dedicated MySQL; run with --ignored --test-threads=1"]
+fn mysql_cli_composite_key_check_init_and_resume() {
+    let mut fixture = Fixture::new();
+    fixture.sql("ALTER TABLE items DROP PRIMARY KEY, MODIFY note VARCHAR(80) NOT NULL, ADD PRIMARY KEY (note,id)");
+    assert!(fixture.success("check").is_empty());
+    assert!(fixture.success("init").is_empty());
+    let state = State::read(&fixture.state).unwrap();
+    assert_eq!(state.tables[0].primary_key_order, [1, 0]);
+    let key = |id: i32| {
+        json!({"type":"composite","value":[
+            {"name":"note","type":"text","value":"abc"},{"name":"id","type":"signed","value":id}
+        ]})
+    };
+    let row = |id: i32| json!({"id":id,"note":"abc"});
+    fixture.sql("INSERT INTO items VALUES (-1,'abc')");
+    assert_eq!(
+        fixture.success("run"),
+        [fixture.expected_row("insert", key(-1), &["id", "note"], Value::Null, row(-1))]
+    );
+    fixture.sql("UPDATE items SET id=2 WHERE id=-1");
+    fixture.sql("DELETE FROM items WHERE id=2");
+    let mut updated = fixture.expected_row("update", key(2), &["id"], row(-1), row(2));
+    updated["previous_pk"] = key(-1);
+    assert_eq!(
+        fixture.success("run"),
+        [
+            updated,
+            fixture.expected_row("delete", key(2), &[], row(2), Value::Null)
+        ]
+    );
+    assert!(fixture.success("run").is_empty());
+    assert!(State::read(&fixture.state).unwrap().position > state.position);
 }

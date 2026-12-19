@@ -107,6 +107,7 @@ A present SQL NULL is `Field { value: RowValue::Null, .. }`. Under MINIMAL, `fie
 | `unsigned` | `Option<bool>` | Logged numeric signedness; `None` means unknown |
 | `collation_id` | `Option<u32>` | Logged character collation ID |
 | `primary_key` | `Option<bool>` | Logged key membership; absent key metadata stays unknown |
+| `primary_key_position` | `Option<usize>` | Zero-based declaration position from optional key metadata |
 | `primary_key_prefix` | `Option<usize>` | Character prefix length; zero means the entire key column |
 
 `Field<'meta, 'event>` contains `column: &'meta ColumnInfo` and `value: RowValue<'event>`. Definitions are shared across events/images with `Arc`; row bytes remain borrowed. The metadata borrow cannot outlive the image, and a borrowed value cannot outlive the event buffer. `into_owned()` retains one raw buffer plus its shared TABLE_MAP plan; `view()` rebuilds borrowed fields without server queries or self-references and preserves the actual checksum.
@@ -249,7 +250,7 @@ The single row example chooses a generic instantiation once at its command-line 
 | `changed` | `&'a Arc<[u16]>` | `Arc<[u16]>` | Shared absolute column indices, in table order |
 | `fields` | `RowOperation<FieldImage<'a>>` | `RowOperation<OwnedFieldImage>` | Logged before/after values and historical column definitions |
 
-`PrimaryKey` variants are `Signed(i64)`, `Unsigned(u64)`, `Text(Cow<'a, str>)` and `Decimal(String)`. Decimal keys never pass through floating point. `OwnedChange::changed_names()` resolves indices using `table`.
+Single-column `PrimaryKey` variants are `Signed(i64)`, `Unsigned(u64)`, `Text(Cow<'a, str>)` and `Decimal(String)`. Decimal keys never pass through floating point. `OwnedChange::changed_names()` resolves indices using `table`.
 
 | `CommittedTransaction<'a>` field | Type | Meaning |
 | --- | --- | --- |
@@ -266,6 +267,14 @@ MINIMAL and FULL use these same normalized types and fields. MINIMAL exposes onl
 See the [event guide](events.md) for JSON output, supported data types, commit delivery and failure behavior.
 
 When TABLE_MAP provides integer signedness or primary-key membership, canal checks these attributes against the historical SQL schema before accepting the mapping. Conflicts return `Error::Schema` before row callbacks or checkpoint acknowledgement. Missing optional attributes stay unknown; they do not override the saved schema.
+
+### Composite keys in 3.0
+
+Add a `PrimaryKey::Composite(Vec<KeyPart<'a>>)` arm to exhaustive matches. Each part pairs a shared historical name (`Arc<str>`) with a `KeyValue` scalar (`Signed`, `Unsigned`, `Text` or `Decimal`). UTF-8 text borrows the input until the change is retained. New and previous keys both count toward the transaction budget.
+
+For custom sources, set `TableMeta.primary_key_order` to zero-based column indices in PRIMARY KEY order, for example `vec![2, 0]`. Mark those columns as primary and non-null. Use `vec![]` only for an unambiguous single key. `TableMeta::validate()` now returns `Result<Vec<u16>>`. Existing single-key snapshots may omit the order. Composite snapshots require a complete, duplicate-free order consistent with their column flags. Canal also checks key order when TABLE_MAP supplies it.
+
+`Rows::next_with_projection(before, after, capture)` visits logged fields once during validation. The callback receives the accumulator for that image, the absolute column index and the borrowed value. Missing columns skip the callback. SQL NULL yields `RowValue::Null`. Discard partial accumulators on error. `next_with_column` remains available.
 
 ### Inspect canal fields
 
@@ -344,7 +353,9 @@ fn main() -> Result<()> {
     let mut conn = connect(&connection)?;
     validate_primary_keys(&mut conn, [("app", "users"), ("app", "orders")])?;
     let config = ReplicationConfig::new(123, "binlog.000001", 4);
-    let mut stream = ReplicationConnection::from_connection(conn, config)?;
+    let mut stream = ReplicationConnection::from_connection_with_read_timeout(
+        conn, config, connection.read_timeout,
+    )?;
     while let Some(view) = stream.next_view()? {
         // Borrowed body: no second raw-frame copy or row-value decoding.
         println!("{} {}", view.header.event_type, view.body.len());
@@ -355,7 +366,7 @@ fn main() -> Result<()> {
 
 Connection configuration controls credentials via an environment variable, TLS CA and timeouts. Replication configuration controls server ID, file/position, blocking mode, required upstream row image and parser options. Row-image requirements are verified, never changed globally. MySQL sends the available binlog bytes; there is no per-column network projection.
 
-`primary_key::validate_primary_keys(&mut conn, tables)` performs optional INFORMATION_SCHEMA preflight before the caller constructs a transport. Selected tables need a supported single-column PRIMARY KEY; missing/composite keys and unsupported types or character sets fail explicitly. The list controls validation, not filtering. Raw transport and row decoding themselves require no key. Canal owns its separate startup eligibility check.
+`primary_key::validate_primary_keys(&mut conn, tables)` performs optional INFORMATION_SCHEMA preflight before the caller constructs a transport. Selected tables need a PRIMARY KEY with supported types and character sets for every component. The list controls validation, not filtering. Raw transport and row decoding themselves require no key. Canal owns its separate startup eligibility check.
 
 - `next_event()` returns typed protocol events and the complete raw bytes.
 - `next_frame()` validates bounds and checksums, retaining raw bytes while leaving body interpretation to custom adapters.
@@ -363,6 +374,8 @@ Connection configuration controls credentials via an environment variable, TLS C
 - `ParserConfig { decode_gtids: false, decode_previous_gtids: false }` retains those bodies as raw events.
 - Typed parsers bind TABLE_MAP and validate image bitmaps at event time; row values remain borrowed and are validated during iteration.
 - `TableMapEvent::columns()` exposes wire metadata; typed parsers compile its definitions before returning a TABLE_MAP.
+
+The heartbeat interval is half the read timeout, capped at 30 seconds. The default read timeout is 90 seconds. On both `ReplicationConnection` and `ReplicationStream<M>`, `from_connection` retains the 30-second heartbeat. For a custom connection, pass its actual socket timeout to `from_connection_with_read_timeout(conn, config, timeout)`. This sets the heartbeat without changing the socket.
 
 ## Protocol and transport limits
 
@@ -373,6 +386,10 @@ Offline files must retain their initial FDE. The on-disk FDE itself carries a CR
 The default parser returns `EventData::TaggedPreviousGtids` for tagged PREVIOUS_GTIDS sets. Its `sids()` iterator borrows each UUID, optional tag and interval block. Ordinary sets retain the `PreviousGtids` variant.
 
 ## Error boundaries
+
+When using `Processor` directly, reload the checkpoint and construct a new processor after a failure inside a transaction or GTID group, a handler error or a persistence failure. The failed instance rejects `process`, `process_binlog` and `finish`. An idle processor with no open GTID group can accept a corrected format description after a format error. Online consumption stops on protocol errors.
+
+Built-in MySQL adapters validate regular, anonymous and tagged GTIDs before opening a group. Only anonymous GTIDs allow zero GNO. Commit and rollback require an advancing, nonzero end position. Transaction boundaries clear selected and excluded table IDs. TABLE_MAP checks the BLOB and TEXT length prefix against the SQL subtype, with 1, 2, 3 and 4 bytes for tiny, regular, medium and long respectively.
 
 | Canal error | Trigger |
 | --- | --- |

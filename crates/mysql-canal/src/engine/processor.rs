@@ -1,7 +1,7 @@
 use crate::{
     Result,
     config::RowImageMode,
-    engine::checkpoint::{State, read_checkpoint, save_checkpoint},
+    engine::checkpoint::{State, read_checkpoint, resolve_state_path, save_checkpoint},
     engine::transaction::TransactionBuffer,
     error::invalid,
     protocol::mysql::event_type as event,
@@ -11,7 +11,12 @@ use crate::{
 use std::path::PathBuf;
 
 /// Per-source transaction engine; adapters own version-specific decoding.
+///
+/// Rebuild from the durable checkpoint after a transaction or GTID group fails,
+/// or after any delivery or persistence error. An invalid idle format description
+/// can be replaced by a valid one before processing more events.
 pub struct Processor {
+    requires_restart: bool,
     converter: super::converter::EventConverter,
     transaction: TransactionBuffer,
     state: State,
@@ -32,6 +37,7 @@ impl Processor {
         row_image: RowImageMode,
     ) -> Result<Self> {
         state.validate()?;
+        let state_path = state_path.as_deref().map(resolve_state_path).transpose()?;
         let mut schema_history = Vec::new();
         if let Some(path) = &state_path
             && path.try_exists()?
@@ -42,7 +48,28 @@ impl Processor {
             }
             schema_history = history;
         }
-        Ok(Self {
+        Ok(Self::from_loaded(
+            state,
+            state_path,
+            schema_history,
+            transaction_budget,
+            registry,
+            selected_adapter,
+            row_image,
+        ))
+    }
+
+    pub(super) fn from_loaded(
+        state: State,
+        state_path: Option<PathBuf>,
+        schema_history: Vec<State>,
+        transaction_budget: usize,
+        registry: VersionRegistry,
+        selected_adapter: Option<String>,
+        row_image: RowImageMode,
+    ) -> Self {
+        Self {
+            requires_restart: false,
             converter: super::converter::EventConverter::new(
                 state.tables.clone(),
                 registry,
@@ -57,7 +84,7 @@ impl Processor {
             track_ddl: false,
             schema_history,
             pending_rotation: false,
-        })
+        }
     }
     /// Enables supported standalone MySQL ALTER statements from this checkpoint.
     pub fn with_ddl_tracking(mut self) -> Self {
@@ -71,7 +98,17 @@ impl Processor {
     pub fn state(&self) -> &State {
         &self.state
     }
+    fn ensure_usable(&self) -> Result<()> {
+        if self.requires_restart {
+            return Err(invalid(
+                "processor failed; restart from the durable checkpoint",
+            ));
+        }
+        Ok(())
+    }
+
     pub fn finish(&self) -> Result<()> {
+        self.ensure_usable()?;
         if !self.converter.is_initialized() {
             return Err(invalid("stream ended without FORMAT_DESCRIPTION"));
         }
@@ -96,6 +133,32 @@ impl Processor {
         event: EventView<'_>,
         sink: &dyn crate::sink::TransactionSink,
     ) -> Result<()> {
+        self.ensure_usable()?;
+        self.process_event(event, sink).inspect_err(|error| {
+            if self.requires_restart || self.group_open || self.transaction.is_active() {
+                self.requires_restart = true;
+                self.transaction.rollback();
+                self.converter.clear_table_maps();
+            }
+            if event.event_type == event::QUERY_EVENT || matches!(error, crate::Error::Statement(_))
+            {
+                eprintln!(
+                    "source {} statement at event end {}:{}, last checkpoint {}:{}: {error}",
+                    self.state.source_id,
+                    self.state.file,
+                    event.log_pos,
+                    self.checkpoint.0,
+                    self.checkpoint.1
+                );
+            }
+        })
+    }
+
+    fn process_event(
+        &mut self,
+        event: EventView<'_>,
+        sink: &dyn crate::sink::TransactionSink,
+    ) -> Result<()> {
         let mut position = self.state.position;
         if event.log_pos != 0
             && !matches!(
@@ -104,17 +167,21 @@ impl Processor {
             )
         {
             let next = u64::from(event.log_pos);
-            if !self.schema_history.is_empty()
-                && !matches!(
-                    event.event_type,
-                    event::FORMAT_DESCRIPTION_EVENT | event::ROTATE_EVENT
-                )
-                && (next <= position
-                    || (self.state.file == self.checkpoint.0 && next <= self.checkpoint.1))
+            if !matches!(
+                event.event_type,
+                event::FORMAT_DESCRIPTION_EVENT | event::ROTATE_EVENT
+            ) && (next <= position
+                || (self.state.file == self.checkpoint.0 && next <= self.checkpoint.1))
             {
-                return Err(invalid("non-increasing event position in versioned stream"));
+                return Err(invalid("non-increasing event position"));
             }
-            position = next;
+            // Replay and reconnect can supply the initial FDE before the checkpoint.
+            if event.event_type != event::FORMAT_DESCRIPTION_EVENT
+                || self.pending_rotation
+                || next > position
+            {
+                position = next;
+            }
         }
         if (self.group_open || self.transaction.is_active())
             && event.event_type == event::FORMAT_DESCRIPTION_EVENT
@@ -143,15 +210,20 @@ impl Processor {
             return self.commit_ddl(event.log_pos, tables, sink);
         }
         let action = result?;
-        if !self.schema_history.is_empty()
-            && event.log_pos == 0
-            && matches!(action, EventAction::Commit | EventAction::Rollback)
-        {
-            return Err(invalid("tracked commit boundary has no end position"));
+        if event.log_pos == 0 && matches!(action, EventAction::Commit | EventAction::Rollback) {
+            return Err(invalid("commit boundary has no end position"));
         }
-        let previous_position = self.state.position;
-        self.state.position = position;
+        if matches!(action, EventAction::Commit | EventAction::Rollback)
+            && !self.transaction.is_active()
+        {
+            return Err(invalid("commit or rollback outside BEGIN"));
+        }
         if event.event_type == event::FORMAT_DESCRIPTION_EVENT && self.pending_rotation {
+            if position < self.state.position {
+                return Err(invalid(
+                    "rotated file format ends before its starting position",
+                ));
+            }
             if !self.schema_history.is_empty() {
                 if self
                     .schema_history
@@ -160,20 +232,13 @@ impl Processor {
                 {
                     return Err(invalid("cannot reuse a binlog filename in schema history"));
                 }
-                if position < previous_position {
-                    return Err(invalid(
-                        "rotated file format ends before its starting position",
-                    ));
-                }
-                let mut baseline = self.state.clone();
-                baseline.position = previous_position;
-                self.schema_history.push(baseline);
+                self.schema_history.push(self.state.clone());
             }
-            if let Some(path) = &self.state_path {
-                save_checkpoint(path, &self.state, &self.schema_history)?;
-                self.record_checkpoint();
-            }
+            self.state.position = position;
+            self.persist()?;
             self.pending_rotation = false;
+        } else {
+            self.state.position = position;
         }
         match action {
             EventAction::Rotate { file, position } => {
@@ -186,7 +251,6 @@ impl Processor {
                 self.pending_rotation |= self.state.file != file;
                 self.state.file = file.into();
                 self.state.position = position;
-                self.converter.clear_table_maps();
             }
             EventAction::Begin => self.transaction.begin()?,
             EventAction::Commit => {
@@ -206,10 +270,7 @@ impl Processor {
             EventAction::Rollback => {
                 self.transaction.rollback();
                 self.group_open = false;
-                if let Some(path) = &self.state_path {
-                    save_checkpoint(path, &self.state, &self.schema_history)?;
-                    self.record_checkpoint();
-                }
+                self.persist()?;
             }
             EventAction::GroupStart if self.group_open || self.transaction.is_active() => {
                 return Err(invalid("new GTID inside unfinished transaction"));
@@ -234,6 +295,7 @@ impl Processor {
         next.position = end.into();
         next.tables = tables;
         let converter = self.converter.with_tables(next.tables.clone())?;
+        self.requires_restart = true;
         sink.commit(&next.source_id, &next, &[])?;
         self.schema_history.push(next.clone());
         if let Some(path) = &self.state_path
@@ -242,10 +304,19 @@ impl Processor {
             self.schema_history.pop();
             return Err(error);
         }
+        self.requires_restart = false;
         self.converter = converter;
         self.state = next;
         self.group_open = false;
         self.record_checkpoint();
+        Ok(())
+    }
+    fn persist(&mut self) -> Result<()> {
+        if let Some(path) = &self.state_path {
+            save_checkpoint(path, &self.state, &self.schema_history)
+                .inspect_err(|_| self.requires_restart = true)?;
+            self.record_checkpoint();
+        }
         Ok(())
     }
     fn record_checkpoint(&mut self) {

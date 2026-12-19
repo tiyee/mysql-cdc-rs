@@ -4,13 +4,17 @@
 
 只需一个依赖即可使用 MySQL CDC 与复制功能。本聚合包重导出 `mysql-canal` 和 `mysql-replication`，保留原有类型、生命周期和行为。
 
+3.0 的 `canal::PrimaryKey::Composite` 包含按声明顺序排列的 `canal::KeyPart`。穷举匹配时须增加对应分支。
+
+回调成功后才保存检查点。如果目录同步失败，文件可能已替换。恢复前重新读盘，按可能重放设计幂等回调。
+
 处理分层为 `pikachu → mysql-canal → mysql-replication`，本聚合包提供两个库的入口，不增加处理阶段。通过 `replication` 订阅 binlog、解析协议事件，也可用 `events::RowsDecoder<M>` 按需检查原始稀疏行镜像；通过 `canal::Canal` 使用白名单转换、已提交事务回调和检查点恢复。事件流与边界见[架构说明](https://github.com/tiyee/mysql-cdc-rs/blob/master/docs/architecture.zh-CN.md)。
 
 通过本地源码集成时，使用以下依赖，请将 `/path/to/mysql-cdc-rs` 替换为实际仓库路径。
 
 ```toml
 [dependencies]
-mysql-cdc-rs = { version = "2.2.1", path = "/path/to/mysql-cdc-rs/crates/mysql-cdc" }
+mysql-cdc-rs = { version = "3.0.0", path = "/path/to/mysql-cdc-rs/crates/mysql-cdc" }
 ```
 
 Rust 导入路径为 `mysql_cdc_rs`，包根路径仅重导出 `canal` 和 `replication`。`canal::Canal` 管理消费生命周期，`canal::config::AppConfig` 定义配置，`canal::Error` / `canal::Result` 处理错误。原始读取器、复制流及其配置和错误归属 `replication`。聚合层没有独立的消费实例、配置或错误类型。
@@ -33,6 +37,32 @@ fn main() -> Result<()> {
         Ok(())
     });
     canal.run()
+}
+```
+
+自定义来源处理 `PRIMARY KEY (tenant_id, order_id)` 时，将对应列标为 `primary_key: true`，表字段仍按原始列序排列。
+
+```rust
+use mysql_cdc_rs::canal::{ColumnMeta, PrimaryKey, Result, TableMeta};
+
+fn orders(columns: Vec<ColumnMeta>) -> Result<TableMeta> {
+    // Table order: order_id, note, tenant_id. Both key columns are marked NOT NULL.
+    let table = TableMeta {
+        schema: "app".into(),
+        table: "orders".into(),
+        columns,
+        primary_key_order: vec![2, 0],
+    };
+    table.validate()?;
+    Ok(table)
+}
+
+fn inspect(key: &PrimaryKey<'_>) {
+    if let PrimaryKey::Composite(parts) = key {
+        for part in parts {
+            println!("{} = {:?}", part.name, part.value);
+        }
+    }
 }
 ```
 

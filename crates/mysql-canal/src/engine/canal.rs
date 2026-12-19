@@ -7,7 +7,7 @@ use crate::{
     sink::TransactionSink,
 };
 use std::{
-    collections::HashSet,
+    collections::{HashMap, HashSet},
     sync::{Arc, Mutex},
 };
 
@@ -21,6 +21,7 @@ pub struct Canal {
     config: AppConfig,
     runtime: Runtime,
     handlers: Vec<Box<dyn TransactionHandler>>,
+    reconnect: HashMap<String, u32>,
     tracked_sources: HashSet<String>,
 }
 
@@ -45,8 +46,26 @@ impl Canal {
             config,
             runtime,
             handlers: Vec::new(),
+            reconnect: HashMap::new(),
             tracked_sources: HashSet::new(),
         })
+    }
+
+    /// Sets the maximum reconnect attempts without checkpoint progress for a named
+    /// source during continuous consumption. Zero (the default) disables retries.
+    pub fn set_reconnect_attempts(&mut self, source_id: &str, attempts: u32) -> Result<()> {
+        if !self
+            .config
+            .sources
+            .iter()
+            .any(|entry| entry.id == source_id)
+        {
+            return Err(Error::Invalid(format!(
+                "unknown reconnect source {source_id}"
+            )));
+        }
+        self.reconnect.insert(source_id.to_owned(), attempts);
+        Ok(())
     }
 
     /// Tracks supported MySQL DDL by file and position for this source.
@@ -103,9 +122,10 @@ impl Canal {
         if self.handlers.is_empty() {
             return Err(Error::Sink("register at least one event handler".into()).into());
         }
-        self.runtime.run_with_ddl_tracking(
+        self.runtime.run_with_reconnect(
             self.config,
             once,
+            &self.reconnect,
             &self.tracked_sources,
             Arc::new(Handlers {
                 handlers: self.handlers,

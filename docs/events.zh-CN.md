@@ -89,6 +89,32 @@ mysql-cdc 会经过三个步骤：
 
 **`changed` 不表示系统逐个比较新旧值后发现的差异。** 它表示 MySQL 在修改后的日志数据中记录了这些字段；字段值可能与修改前相同。
 
+### 联合主键
+
+假设表定义了 `PRIMARY KEY (tenant_id, order_id)`，MINIMAL 的更新后镜像只记录新订单号。以下片段展示变更中的主键和变动列。即使表中 `order_id` 排在前面，主键仍按声明顺序输出。
+
+```json
+{
+  "pk": {
+    "type": "composite",
+    "value": [
+      {"name": "tenant_id", "type": "unsigned", "value": 100},
+      {"name": "order_id", "type": "text", "value": "A002"}
+    ]
+  },
+  "previous_pk": {
+    "type": "composite",
+    "value": [
+      {"name": "tenant_id", "type": "unsigned", "value": 100},
+      {"name": "order_id", "type": "text", "value": "A001"}
+    ]
+  },
+  "changed": ["order_id"]
+}
+```
+
+Canal 从更新前的完整主键出发，只替换更新后镜像中出现的分量。只有解码后的值实际变化时才输出 `previous_pk`。即使定义了 `order_id(3)` 这样的索引前缀，比较和输出也使用完整列值，因此示例中仅后缀变化也会带上旧键。`fields.after` 仍然省略日志未记录的租户 ID。FULL 同样比较完整主键，UPDATE 的 `changed` 列出全部列。
+
 ## MINIMAL 和 FULL 记录了什么
 
 “行镜像”就是日志保存的那部分行数据。`before` 表示修改前的数据，`after` 表示修改后的数据。
@@ -102,7 +128,7 @@ mysql-cdc 会经过三个步骤：
 | age | 未记录 | NULL | 20 | NULL |
 | status | 未记录 | 未记录 | active | active |
 
-对本系统支持的单列主键表，MINIMAL 更新前的数据用主键定位记录，修改后只含日志实际记录的列。FULL 的每份行镜像包含全部列。
+单列和联合主键表的 MINIMAL 更新前镜像都用全部主键列定位记录，修改后只含日志实际记录的列。FULL 的每份行镜像包含全部列。
 
 两种模式的 **通用事件字段不变**，上例的区别是：
 
@@ -431,7 +457,7 @@ FULL 遇到缺列的镜像会返回 `Error::Unsupported`，不会把稀疏数据
 | 列类型与布局 | `column.definition` | `wire_type()`、`column_type()`、`nullable()`、`metadata()` |
 | 数字符号 | `column.unsigned` | 可选元数据；缺失时不猜测 signed/unsigned |
 | 字符排序规则 | `column.collation_id` | 可选 collation ID |
-| 主键元数据 | `column.primary_key`、`primary_key_prefix` | 可选成员关系及前缀长度；不增加原始读取的主键要求 |
+| 主键元数据 | `column.primary_key`、`primary_key_prefix` | 可选成员关系、声明顺序（`primary_key_position`）及前缀长度；不增加原始读取的主键要求 |
 | 此次记录的值 | `value` | `RowValue::Null`、`Integer`、`Bytes`、`Decimal` 等 |
 
 例如 after 中的 name 字段同时提供索引 1、可用的列名及类型定义，以及借用的 `RowValue::Bytes(b"Bob")`。整数通过 `RowValue::Integer` 保留原始宽度，按已知符号属性使用 `signed()` / `unsigned()`；文本是借用字节，DECIMAL 保留精度与 scale。
@@ -591,7 +617,7 @@ COMMIT;
 
 ## 支持范围与停止条件
 
-CDC 要求单列主键，支持整数、精确 DECIMAL，以及 utf8、utf8mb3、utf8mb4、ascii、latin1 的 CHAR/VARCHAR。联合主键、无主键和未支持的主键类型会报错。大整数消费方应使用能保留精度的 JSON 解析器。
+CDC 要求表有 PRIMARY KEY，每个分量都必须非空。支持整数、精确 DECIMAL，以及 utf8、utf8mb3、utf8mb4、ascii、latin1 的 CHAR/VARCHAR。只有 UNIQUE 索引或任一分量类型不受支持时会报错。大整数消费方应使用能保留精度的 JSON 解析器。
 
 遇到未跟踪的表结构变更（DDL）、不支持的语句或格式、损坏/截断日志、缺失主键、字段元数据不匹配，程序会停止。未确认的事务不会推进磁盘检查点。NOT NULL 列出现 NULL 也会报错，不会因为它不是主键而忽略。
 

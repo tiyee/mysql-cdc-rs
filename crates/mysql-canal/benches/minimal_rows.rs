@@ -6,11 +6,12 @@ use std::{hint::black_box, time::Instant};
 
 fn main() {
     for width in [3, 80] {
-        bench_sparse_update(width);
+        bench_sparse_update(width, false);
+        bench_sparse_update(width, true);
     }
 }
 
-fn bench_sparse_update(width: usize) {
+fn bench_sparse_update(width: usize, mixed: bool) {
     let mut meta = basic();
     for i in meta.columns.len()..width {
         meta.columns.push(column(&format!("c{i}"), "int", false));
@@ -21,6 +22,15 @@ fn bench_sparse_update(width: usize) {
     types[1] = 15;
     let mut before = vec![0; width.div_ceil(8)];
     before[key_index / 8] |= 1 << (key_index % 8);
+    let label = if mixed {
+        meta.columns[1].primary_key = true;
+        meta.columns[1].nullable = false;
+        meta.primary_key_order = vec![key_index as u16, 1];
+        before[0] |= 2;
+        "int + text"
+    } else {
+        "int"
+    };
     let mut after = vec![0; width.div_ceil(8)];
     after[0] = 2;
     let mut decoder = Decoder::<mysql_canal::Minimal>::new(vec![meta.clone()]).unwrap();
@@ -29,7 +39,13 @@ fn bench_sparse_update(width: usize) {
         let mut images = Vec::new();
         for id in 0..batch {
             images.push(0);
+            if mixed && key_index > 1 {
+                images.extend([1, b'y']);
+            }
             images.extend(id.to_le_bytes());
+            if mixed && key_index == 0 {
+                images.extend([1, b'y']);
+            }
             images.extend([0, 1, b'x']);
         }
         let data = rows(1, UPDATE_ROWS_EVENT, width, &before, &after, &images);
@@ -38,8 +54,8 @@ fn bench_sparse_update(width: usize) {
         let mut sum = 0i64;
         for _ in 0..iterations {
             decode_rows(&mut decoder, UPDATE_ROWS_EVENT, black_box(&data), |c| {
-                if let PrimaryKey::Signed(id) = c.pk {
-                    sum = sum.wrapping_add(black_box(id));
+                if let PrimaryKey::Signed(id) = black_box(&c.pk) {
+                    sum = sum.wrapping_add(black_box(*id));
                 }
                 black_box(c.changed);
                 Ok(())
@@ -49,7 +65,7 @@ fn bench_sparse_update(width: usize) {
         let seconds = start.elapsed().as_secs_f64();
         black_box(sum);
         println!(
-            "MINIMAL {width} columns, int PK at {key_index}, {batch} rows/event: {:.0} rows/s ({:.1} ns/row); decode only",
+            "MINIMAL {width} columns, {label} PK at {key_index}, {batch} rows/event: {:.0} rows/s ({:.1} ns/row); decode only",
             1_000_000.0 / seconds,
             seconds * 1000.0
         );

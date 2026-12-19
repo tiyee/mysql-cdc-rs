@@ -837,6 +837,7 @@ fn trait_object_row_decoder_preserves_borrowed_utf8_key() {
     key.charset = Some("utf8mb4".into());
     key.octet_length = Some(100);
     let meta = TableMeta {
+        primary_key_order: vec![],
         schema: "app".into(),
         table: "users".into(),
         columns: vec![key],
@@ -1422,4 +1423,323 @@ fn detailed_run_retains_the_source_id_and_original_error() {
     assert_eq!(errors[0].source_id, "east");
     assert!(matches!(&errors[0].error, Error::Sink(message) if message == "rejected"));
     assert_eq!(State::read(&path).unwrap().position, 4);
+}
+
+struct RecoveryPlugin {
+    sessions: AtomicUsize,
+    starts: Arc<Mutex<Vec<u64>>>,
+    failures: usize,
+    broken_pipe: bool,
+}
+impl SourcePlugin for RecoveryPlugin {
+    fn name(&self) -> &str {
+        "fake"
+    }
+    fn connect(
+        &self,
+        config: &Config,
+        registry: &VersionRegistry,
+    ) -> Result<Box<dyn SourceSession>> {
+        let inner = FakePlugin {
+            barrier: None,
+            same_uuid: false,
+            broken: false,
+        }
+        .connect(config, registry)?;
+        Ok(Box::new(RecoverySession {
+            inner,
+            starts: self.starts.clone(),
+            broken_pipe: self.broken_pipe,
+            disconnect: self.sessions.fetch_add(1, Ordering::Relaxed) < self.failures,
+        }))
+    }
+}
+struct RecoverySession {
+    inner: Box<dyn SourceSession>,
+    starts: Arc<Mutex<Vec<u64>>>,
+    disconnect: bool,
+    broken_pipe: bool,
+}
+impl SourceSession for RecoverySession {
+    fn info(&self) -> &ServerInfo {
+        self.inner.info()
+    }
+    fn load_tables(&mut self, config: &Config) -> Result<Vec<TableMeta>> {
+        self.inner.load_tables(config)
+    }
+    fn initialize(&mut self, id: &str, config: &Config) -> Result<State> {
+        self.inner.initialize(id, config)
+    }
+    fn start(self: Box<Self>, _: &Config, state: &State, _: bool) -> Result<Box<dyn EventStream>> {
+        self.starts.lock().unwrap().push(state.position);
+        let mut first = packets("5.7.44", 11, false);
+        let mut second = packets("5.7.44", 12, false);
+        for p in second.iter_mut().skip(1) {
+            p.position += 240;
+        }
+        if state.position == 4 {
+            first.extend(second.into_iter().skip(1));
+        } else {
+            assert_eq!(state.position, 240);
+            first = second;
+        }
+        if self.disconnect {
+            first.pop();
+        }
+        Ok(Box::new(RecoveryStream {
+            events: FakeEvents {
+                packets: first,
+                index: 0,
+            },
+            broken_pipe: self.broken_pipe,
+            disconnect: self.disconnect,
+        }))
+    }
+}
+struct RecoveryStream {
+    events: FakeEvents,
+    disconnect: bool,
+    broken_pipe: bool,
+}
+impl EventStream for RecoveryStream {
+    fn next_event(&mut self) -> Result<Option<EventView<'_>>> {
+        if self.events.index == self.events.packets.len() && self.disconnect {
+            if self.broken_pipe {
+                return Err(std::io::Error::from(std::io::ErrorKind::BrokenPipe).into());
+            }
+            return Err(Error::Mysql(mysql::Error::server_disconnected()));
+        }
+        self.events.next_event()
+    }
+}
+
+#[test]
+fn reconnect_uses_durable_position_and_bounds_attempts_without_progress() {
+    use mysql_canal::{Canal, CommittedTransaction, PrimaryKey, RunError};
+    for (once, attempts, failures, expected_starts) in [
+        (false, 1, 1, vec![4, 240]),
+        (false, 1, 3, vec![4, 240]),
+        (false, 0, 1, vec![4]),
+        (true, 3, 1, vec![4]),
+    ] {
+        let temp = Temp::new();
+        let entry = temp.config("east");
+        let path = entry.config.state_file.clone();
+        let starts = Arc::new(Mutex::new(Vec::new()));
+        let mut rt = Runtime::default();
+        rt.sources
+            .register(Arc::new(RecoveryPlugin {
+                starts: starts.clone(),
+                sessions: AtomicUsize::new(0),
+                failures,
+                broken_pipe: false,
+            }))
+            .unwrap();
+        let mut canal = Canal::with_runtime(
+            AppConfig {
+                sources: vec![entry],
+            },
+            rt,
+        )
+        .unwrap();
+        canal.set_reconnect_attempts("east", attempts).unwrap();
+        let keys = Arc::new(Mutex::new(Vec::new()));
+        let observed = keys.clone();
+        canal.add_handle(move |tx: CommittedTransaction<'_>| {
+            assert_eq!(tx.changes.len(), 1);
+            observed.lock().unwrap().push(tx.changes[0].pk.clone());
+            Ok(())
+        });
+        let result = if once {
+            canal.run_once_detailed()
+        } else {
+            canal.run_detailed()
+        };
+        assert_eq!(*starts.lock().unwrap(), expected_starts);
+        let mut expected_keys = vec![PrimaryKey::Signed(11)];
+        let recovered = failures < expected_starts.len();
+        if recovered {
+            result.unwrap();
+            expected_keys.push(PrimaryKey::Signed(12));
+        } else {
+            assert!(
+                matches!(result, Err(RunError::Sources(errors)) if errors.len() == 1 && errors[0].source_id == "east" && matches!(errors[0].error, Error::Mysql(mysql::Error::IoError(_))))
+            );
+        }
+        assert_eq!(*keys.lock().unwrap(), expected_keys);
+        assert_eq!(
+            State::read(&path).unwrap().position,
+            if recovered { 480 } else { 240 }
+        );
+    }
+}
+
+#[test]
+fn sink_broken_pipe_is_terminal_even_with_retries_enabled() {
+    use mysql_canal::{Canal, CommittedTransaction, RunError};
+    let temp = Temp::new();
+    let entry = temp.config("east");
+    let path = entry.config.state_file.clone();
+    let starts = Arc::new(Mutex::new(Vec::new()));
+    let mut rt = Runtime::default();
+    rt.sources
+        .register(Arc::new(RecoveryPlugin {
+            starts: starts.clone(),
+            sessions: AtomicUsize::new(0),
+            failures: 0,
+            broken_pipe: false,
+        }))
+        .unwrap();
+    let mut canal = Canal::with_runtime(
+        AppConfig {
+            sources: vec![entry],
+        },
+        rt,
+    )
+    .unwrap();
+    canal.set_reconnect_attempts("east", 3).unwrap();
+    canal.add_handle(|_: CommittedTransaction<'_>| {
+        Err(std::io::Error::from(std::io::ErrorKind::BrokenPipe).into())
+    });
+    canal.add_handle(|_: CommittedTransaction<'_>| panic!("later handlers must not run"));
+    let RunError::Sources(failures) = canal.run_detailed().unwrap_err() else {
+        panic!("expected a worker failure");
+    };
+    assert_eq!(failures.len(), 1);
+    assert!(
+        matches!(&failures[0].error, Error::Io(e) if e.kind() == std::io::ErrorKind::BrokenPipe)
+    );
+    assert_eq!(starts.lock().unwrap().as_slice(), [4]);
+    assert_eq!(State::read(&path).unwrap().position, 4);
+}
+
+#[test]
+fn resumed_sources_keep_independent_composite_orders_for_the_same_table_id() {
+    let temp = Temp::new();
+    let east = temp.config("east");
+    let west = temp.config("west");
+    let mut meta = composite();
+    for entry in [&east, &west] {
+        let mut snapshot = state();
+        snapshot.source_id.clone_from(&entry.id);
+        snapshot.source_uuid.clone_from(&entry.id);
+        snapshot.source_plugin = "fake".into();
+        snapshot.tables[0] = meta.clone();
+        snapshot.save(&entry.config.state_file).unwrap();
+        meta.primary_key_order.reverse();
+    }
+    let mut packets = packets("8.4.6", 11, false);
+    packets[2].body = table_map(7, &meta, &[3, 15, 3], &[100, 0]);
+    packets[3].body = rows(
+        7,
+        UPDATE_ROWS_EVENT,
+        3,
+        &[3],
+        &[4],
+        &[0, 11, 0, 0, 0, 1, b'x', 0, 25, 0, 0, 0],
+    );
+    let mut sources = SourceRegistry::empty();
+    sources.register(Arc::new(ScriptedPlugin(packets))).unwrap();
+    let output = SharedWriter::default();
+    Runtime {
+        sources,
+        versions: VersionRegistry::default(),
+    }
+    .run(
+        AppConfig {
+            sources: vec![east, west],
+        },
+        true,
+        Arc::new(JsonLinesSink::new(output.clone())),
+    )
+    .unwrap();
+    let bytes = output.0.lock().unwrap();
+    let mut lines: Vec<serde_json::Value> = std::str::from_utf8(&bytes)
+        .unwrap()
+        .lines()
+        .map(|line| serde_json::from_str(line).unwrap())
+        .collect();
+    lines.sort_by_key(|v| v["source"].as_str().unwrap().to_string());
+    assert_eq!(lines.len(), 2);
+    for (i, id) in ["east", "west"].iter().enumerate() {
+        let mut pk = composite_pk("x", 11);
+        if i == 1 {
+            pk["value"].as_array_mut().unwrap().reverse();
+        }
+        assert_eq!(lines[i]["source"], *id);
+        assert_eq!(lines[i]["pk"], pk);
+        assert!(lines[i].get("previous_pk").is_none());
+        let saved = State::read(&temp.config(id).config.state_file).unwrap();
+        assert_eq!(saved.position, 240);
+        assert_eq!(
+            saved.tables[0].primary_key_order,
+            if i == 0 { [1, 0] } else { [0, 1] }
+        );
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn retargeted_alias_takes_effect_only_on_next_run() {
+    use mysql_canal::{Canal, CommittedTransaction, RunError};
+    use std::{fs, os::unix::fs::symlink};
+    let temp = Temp::new();
+    let entry = temp.config("east");
+    let alias = entry.config.state_file.clone();
+    let original = temp.0.join("a");
+    let replacement = temp.0.join("b");
+    symlink("a", &alias).unwrap();
+    let config = AppConfig {
+        sources: vec![entry],
+    };
+    assert!(matches!(config.validate(), Err(Error::Io(_))));
+    let mut snapshot = state();
+    snapshot.source_id = "east".into();
+    snapshot.source_uuid = "east".into();
+    snapshot.source_plugin = "fake".into();
+    snapshot.save(&original).unwrap();
+    snapshot.source_uuid = "unexpected".into();
+    snapshot.save(&replacement).unwrap();
+    let bytes = fs::read(&replacement).unwrap();
+    let mut west = temp.config("west");
+    west.config.state_file = original.clone();
+    assert!(
+        matches!(AppConfig{sources:vec![temp.config("east"),west]}.validate(),Err(Error::Schema(e)) if e.contains("different state files"))
+    );
+    let starts = Arc::new(Mutex::new(Vec::new()));
+    let runtime = || {
+        let mut rt = Runtime::default();
+        rt.sources
+            .register(Arc::new(RecoveryPlugin {
+                starts: starts.clone(),
+                sessions: AtomicUsize::new(0),
+                failures: 1,
+                broken_pipe: true,
+            }))
+            .unwrap();
+        rt
+    };
+    let mut canal = Canal::with_runtime(config, runtime()).unwrap();
+    canal.set_reconnect_attempts("east", 1).unwrap();
+    let link = alias.clone();
+    canal.add_handle(move |tx: CommittedTransaction<'_>| {
+        if tx.checkpoint.position == 240 {
+            fs::remove_file(&link)?;
+            symlink("b", &link)?;
+        }
+        Ok(())
+    });
+    canal.run_detailed().unwrap();
+    assert_eq!(*starts.lock().unwrap(), [4, 240]);
+    assert_eq!(State::read(&original).unwrap().position, 480);
+    assert_eq!(fs::read_link(&alias).unwrap(), PathBuf::from("b"));
+    let result = runtime().run_detailed(
+        AppConfig {
+            sources: vec![temp.config("east")],
+        },
+        true,
+        Arc::new(JsonLinesSink::new(Vec::<u8>::new())),
+    );
+    assert!(matches!(result,Err(RunError::Setup(Error::Schema(s))) if s.contains("UUID")));
+    assert_eq!(fs::read(&replacement).unwrap(), bytes);
 }

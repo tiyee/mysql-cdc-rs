@@ -4,13 +4,15 @@
 
 mysql-cdc 的中间层，基于 `mysql-replication` 将 binlog 转为通用 CDC 变更，管理事务、历史 schema 和检查点。上层 `pikachu` 提供 CLI；本库不注册默认输出处理器。
 
+3.0 新增 `PrimaryKey::Composite`。每个 `KeyPart` 按主键声明顺序提供列名和精确的 `KeyValue`。主键变化时 `previous_pk` 提供完整旧键。旧单列键检查点可继续使用。
+
 ## 监听已提交事务
 
 通过本地源码集成时，使用以下依赖，请将 `/path/to/mysql-cdc-rs` 替换为实际仓库路径。
 
 ```toml
 [dependencies]
-mysql-canal = { version = "2.2.1", path = "/path/to/mysql-cdc-rs/crates/mysql-canal" }
+mysql-canal = { version = "3.0.0", path = "/path/to/mysql-cdc-rs/crates/mysql-canal" }
 ```
 
 ```rust,no_run
@@ -60,6 +62,10 @@ fn full_decoder(tables: Vec<TableMeta>) -> Result<Decoder<Full>> {
 ```
 
 MINIMAL 使用 `Decoder::<Minimal>::new(tables)`。两种模式交付相同的 `Change` / `CommittedTransaction` API；MINIMAL 仅保留日志记录字段，FULL 的每份适用镜像保留全部列；FULL 的 `changed` 包含全部 after-image 列，也可能包含值未改变的列。见[监听示例](examples/listen.rs)。
+
+直接使用 `Processor` 时，事务或 GTID 组内处理出错、回调失败或检查点保存失败后，重新读取磁盘检查点并新建处理器。原实例的 `process`、`process_binlog` 和 `finish` 会拒绝继续。空闲且没有打开的 GTID 组时，若仅格式描述解析失败，可以重新提供有效的格式描述。在线消费遇到协议错误会停止。
+
+`state_file` 可以是指向现有文件的符号链接。启动时按最终目标去重并加锁，重连沿用同一路径。改指后重启才生效。悬空链接和循环链接会报错。新文件的父目录必须存在。`State::save` 会先校验现有检查点，遇到损坏文件会保留原字节。请先备份并恢复与来源和位点一致的有效快照。
 
 ## 离线回放
 

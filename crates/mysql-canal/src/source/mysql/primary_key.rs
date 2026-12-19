@@ -1,7 +1,8 @@
 //! CDC startup eligibility checks, using the same key rules as row conversion.
 
 use crate::{ColumnMeta, Error, Result, error::invalid, model::schema::key_decoder};
-use mysql::{Conn, params, prelude::Queryable};
+use mysql::{Conn, Params, prelude::Queryable};
+use std::collections::HashMap;
 
 type KeyColumn = (
     String,
@@ -12,48 +13,77 @@ type KeyColumn = (
     Option<u32>,
 );
 
-/// Checks selected tables before replication starts, without modifying the server.
-///
-/// Each table must have one primary-key column: an integer, exact DECIMAL, or
-/// CHAR/VARCHAR using utf8, utf8mb3, utf8mb4, ascii or latin1. A UNIQUE index is
-/// not a substitute for a PRIMARY KEY. Names are matched exactly.
-pub(super) fn validate_primary_keys<'a>(
+/// Validate each selected table and return its key in index order.
+/// Use bounded batches without sharing metadata across consistency boundaries.
+pub(super) fn key_names(
     conn: &mut Conn,
-    tables: impl IntoIterator<Item = (&'a str, &'a str)>,
-) -> Result<()> {
-    let mut checked = false;
-    for (schema, table) in tables {
-        checked = true;
-        if schema.is_empty() || table.is_empty() {
-            return Err(invalid(
-                "primary-key check requires a database and table name",
-            ));
-        }
-        let columns: Vec<KeyColumn> = conn.exec(
-            "SELECT c.COLUMN_NAME, c.DATA_TYPE, c.COLUMN_TYPE, c.CHARACTER_SET_NAME, c.NUMERIC_PRECISION, c.NUMERIC_SCALE \
-             FROM information_schema.KEY_COLUMN_USAGE k \
-             JOIN information_schema.COLUMNS c \
-             ON BINARY c.TABLE_SCHEMA=BINARY k.TABLE_SCHEMA \
-             AND BINARY c.TABLE_NAME=BINARY k.TABLE_NAME AND BINARY c.COLUMN_NAME=BINARY k.COLUMN_NAME \
-             WHERE BINARY k.TABLE_SCHEMA=:schema AND BINARY k.TABLE_NAME=:table \
-             AND k.CONSTRAINT_NAME='PRIMARY' ORDER BY k.ORDINAL_POSITION",
-            params! { "schema" => schema, "table" => table },
-        )?;
-        validate_columns(schema, table, &columns)?;
-    }
-    if !checked {
+    tables: &[crate::config::WhitelistTable],
+) -> Result<Vec<Vec<String>>> {
+    if tables.is_empty() {
         return Err(invalid("primary-key check requires at least one table"));
+    }
+    let mut keys = Vec::with_capacity(tables.len());
+    for batch in tables
+        .chunk_by(|a, b| a.schema == b.schema)
+        .flat_map(|group| group.chunks(128))
+    {
+        // Keep the schema predicates indexable. The join and Rust map lookup
+        // still require exact names even on case-insensitive metadata views.
+        let mut params = Vec::with_capacity(batch.len() + 2);
+        params.push(batch[0].schema.as_str().into());
+        params.push(batch[0].schema.as_str().into());
+        for table in batch {
+            if table.schema.is_empty() || table.table.is_empty() {
+                return Err(invalid(
+                    "primary-key check requires a database and table name",
+                ));
+            }
+            params.push(table.table.as_str().into());
+        }
+        let placeholders = vec!["?"; batch.len()].join(",");
+        let sql = format!("SELECT k.TABLE_SCHEMA, k.TABLE_NAME, c.COLUMN_NAME, c.DATA_TYPE,
+            c.COLUMN_TYPE, c.CHARACTER_SET_NAME, c.NUMERIC_PRECISION, c.NUMERIC_SCALE
+            FROM information_schema.KEY_COLUMN_USAGE k
+            JOIN information_schema.COLUMNS c
+            ON c.TABLE_NAME=k.TABLE_NAME AND c.COLUMN_NAME=k.COLUMN_NAME
+            AND BINARY c.TABLE_SCHEMA=BINARY k.TABLE_SCHEMA
+            AND BINARY c.TABLE_NAME=BINARY k.TABLE_NAME AND BINARY c.COLUMN_NAME=BINARY k.COLUMN_NAME
+            WHERE k.TABLE_SCHEMA=? AND c.TABLE_SCHEMA=? AND k.TABLE_NAME IN ({placeholders})
+            AND k.CONSTRAINT_NAME='PRIMARY' ORDER BY k.ORDINAL_POSITION");
+        let mut by_table: HashMap<(String, String), Vec<KeyColumn>> = HashMap::new();
+        for row in conn.exec_iter(sql, Params::Positional(params))? {
+            let (schema, table, name, kind, definition, charset, precision, scale) =
+                mysql::from_row_opt(row?).map_err(|_| invalid("invalid primary-key metadata"))?;
+            by_table
+                .entry((schema, table))
+                .or_default()
+                .push((name, kind, definition, charset, precision, scale));
+        }
+        for t in batch {
+            let columns = by_table
+                .get(&(t.schema.clone(), t.table.clone()))
+                .map(Vec::as_slice)
+                .unwrap_or_default();
+            validate_columns(&t.schema, &t.table, columns)?;
+            keys.push(columns.iter().map(|c| c.0.clone()).collect());
+        }
+    }
+    Ok(keys)
+}
+
+fn validate_columns(schema: &str, table: &str, columns: &[KeyColumn]) -> Result<()> {
+    if columns.is_empty() {
+        return Err(Error::Unsupported(format!(
+            "{schema}.{table} requires a primary key"
+        )));
+    }
+    for column in columns {
+        validate_column(schema, table, column)?;
     }
     Ok(())
 }
 
-fn validate_columns(schema: &str, table: &str, columns: &[KeyColumn]) -> Result<()> {
-    let [column] = columns else {
-        return Err(Error::Unsupported(format!(
-            "{schema}.{table} requires exactly one primary-key column; found {}",
-            columns.len()
-        )));
-    };
+fn validate_column(schema: &str, table: &str, column: &KeyColumn) -> Result<()> {
     let (name, data_type, column_type, charset, precision, scale) = column;
     // Startup needs only the key metadata; historical row decoding uses the
     // complete schema saved at the checkpoint, never this current-server view.
@@ -95,12 +125,17 @@ mod tests {
     }
 
     #[test]
-    fn rejects_missing_and_composite_primary_keys() {
-        for columns in [vec![], vec![column("int"), column("varchar")]] {
-            let error = validate_columns("app", "users", &columns).unwrap_err();
-            assert!(matches!(error, Error::Unsupported(message)
-                if message == format!("app.users requires exactly one primary-key column; found {}", columns.len())));
-        }
+    fn requires_a_key_and_checks_every_component() {
+        assert!(matches!(validate_columns("app", "users", &[]),
+            Err(Error::Unsupported(message)) if message == "app.users requires a primary key"));
+        let mut part = column("bigint");
+        part.0 = "tenant".into();
+        validate_columns("app", "users", &[column("int"), part.clone()]).unwrap();
+        part.1 = "float".into();
+        assert!(
+            matches!(validate_columns("app", "users", &[column("int"), part]),
+            Err(Error::Unsupported(message)) if message.contains("app.users.tenant: primary-key type float"))
+        );
     }
 
     #[test]
