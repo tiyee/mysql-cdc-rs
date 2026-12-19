@@ -12,7 +12,7 @@ To integrate from local source, use the dependency below; replace `/path/to/mysq
 
 ```toml
 [dependencies]
-mysql-replication = { version = "3.0.0", path = "/path/to/mysql-cdc-rs/crates/mysql-replication" }
+mysql-replication = { version = "3.0.1", path = "/path/to/mysql-cdc-rs/crates/mysql-replication" }
 ```
 
 ```rust,no_run

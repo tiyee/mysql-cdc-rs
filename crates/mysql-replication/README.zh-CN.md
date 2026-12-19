@@ -12,7 +12,7 @@ mysql-cdc 的底层 Rust 库，负责同步监听 MySQL binlog、解析协议并
 
 ```toml
 [dependencies]
-mysql-replication = { version = "3.0.0", path = "/path/to/mysql-cdc-rs/crates/mysql-replication" }
+mysql-replication = { version = "3.0.1", path = "/path/to/mysql-cdc-rs/crates/mysql-replication" }
 ```
 
 ```rust,no_run
