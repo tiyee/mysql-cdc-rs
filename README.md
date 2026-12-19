@@ -22,6 +22,8 @@ mysql-cdc-rs ──────────> mysql-canal + mysql-replication
 
 In 3.0, Rust callers matching every `PrimaryKey` variant must handle `Composite`. Single-column JSON and existing single-key checkpoints remain compatible. See the [API migration notes](docs/event-api.md#composite-keys-in-30).
 
+If your code names the `toml::de::Error` type wrapped by `canal::Error::Toml`, use `toml = "1"` in your `Cargo.toml`. Existing configuration files need no changes.
+
 All four package manifests specify **3.0.0** and require Rust **1.89+**. The real-server matrix covers the historical Oracle MySQL 5.7 and 8.0 series, the 8.4 and 9.7 LTS series, and the 26.10 Innovation series. It tests the first and latest available Docker patch in each LTS series. Built-in adapters also accept 8.1–8.3 and 9.0. See the [testing guide](docs/testing.md).
 
 ## CLI example
