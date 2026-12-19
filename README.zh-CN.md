@@ -20,6 +20,8 @@ mysql-cdc-rs ──────────> mysql-canal + mysql-replication
 | [pikachu](crates/pikachu/README.zh-CN.md) | `pikachu-cdc` | 基于 Canal 的 CLI 产品，默认输出 JSON Lines |
 | [mysql-cdc-rs](crates/mysql-cdc/README.zh-CN.md) | Rust 统一入口 | 统一库入口，重导出两个底层库 |
 
+以修改订单号为例，`mysql-replication` 从 binlog 读取行镜像，`mysql-canal` 根据表结构还原[完整的联合主键](#联合主键)，在事务提交后交付变更。`pikachu-cdc` 将变更输出为 JSON Lines。Rust 应用也可以通过 `mysql_cdc_rs::canal` 的事务回调接收同一条变更。
+
 升级到 3.0 时，穷举匹配 `PrimaryKey` 的 Rust 代码需要处理 `Composite` 分支。单列主键的 JSON 保持不变，已有单列主键检查点可继续使用。详见 [API 迁移说明](docs/event-api.zh-CN.md#30-联合主键迁移)。
 
 如果代码显式使用了 `canal::Error::Toml` 包含的 `toml::de::Error` 类型，请在 `Cargo.toml` 中改用 `toml = "1"`。已有配置文件无需修改。
@@ -127,6 +129,52 @@ MINIMAL 模式下，这条变更通知表示“哪条记录被修改、日志记
 
 通知中的 `pk` 是用来定位记录的主键，`changed` 是日志记录的字段名。`fields.before` 包含日志记录的主键，`fields.after` 包含 Bob、21 及对应列元数据。FULL 下，`changed` 还会包含值未改变但被完整记录的字段。完整对比见[事件说明](docs/events.zh-CN.md)。
 
+## 联合主键
+
+假设不同租户可以使用相同的订单号。启动 CDC 前，先创建下表，并将 `app.orders` 加入来源的表白名单。Canal 会自动从 MySQL 读取主键定义，无需在配置文件里指定主键列。
+
+```sql
+CREATE TABLE app.orders (
+  code VARCHAR(16) NOT NULL,
+  note INT,
+  tenant BIGINT UNSIGNED NOT NULL,
+  PRIMARY KEY (tenant, code)
+) ENGINE=InnoDB;
+```
+
+启动 CDC 后，为租户 100 插入一条订单，修改订单号并提交事务。
+
+```sql
+START TRANSACTION;
+INSERT INTO app.orders (tenant, code, note) VALUES (100, 'ABC1', 42);
+UPDATE app.orders SET code = 'ABC2' WHERE tenant = 100 AND code = 'ABC1';
+COMMIT;
+```
+
+如果 MINIMAL 的更新后镜像只记录了 `code`，Canal 会从更新前镜像取出 `tenant`，还原完整主键。下面节选自 UPDATE 事件。虽然表中第一列是 `code`，新旧主键都按 **`PRIMARY KEY` 声明顺序**输出，`tenant` 排在前面。
+
+```json
+{
+  "pk": {
+    "type": "composite",
+    "value": [
+      {"name": "tenant", "type": "unsigned", "value": 100},
+      {"name": "code", "type": "text", "value": "ABC2"}
+    ]
+  },
+  "previous_pk": {
+    "type": "composite",
+    "value": [
+      {"name": "tenant", "type": "unsigned", "value": 100},
+      {"name": "code", "type": "text", "value": "ABC1"}
+    ]
+  },
+  "changed": ["code"]
+}
+```
+
+下游可以用 `previous_pk` 定位旧记录，再用 `pk` 保存新记录。如果只修改 `note`，事件会省略 `previous_pk`。FULL 模式下，虽然 `changed` 会列出所有列，但也只有主键值实际变化时才会输出 `previous_pk`。前缀索引的处理规则见[联合主键事件说明](docs/events.zh-CN.md#联合主键)。
+
 ## 库使用示例
 
 通过本地源码集成时，使用以下依赖，请将 `/path/to/mysql-cdc-rs` 替换为实际仓库路径。
@@ -176,7 +224,8 @@ fn main() -> Result<()> {
 - 首次启动从当前提交位点开始，不做全量快照；后续使用检查点保存的历史 schema 恢复。
 - COMMIT 后交付完整事务，回滚丢弃。所有处理器成功后才保存检查点，故障可能导致重放，消费方须幂等。
 - InnoDB 应用可以设置、释放和回滚到保存点。MySQL 通常会在提交前从 binlog 中移除已撤销的行。若 binlog 中出现显式 `ROLLBACK TO`（例如事务还写入了非事务表），CDC 在该语句处停止，保留上次确认的检查点。
-- 单列和联合主键都支持整数、精确 DECIMAL 及受支持字符集的 CHAR/VARCHAR。联合主键按 PRIMARY KEY 声明顺序列出列名、类型和值，见 [JSON 示例](docs/events.zh-CN.md#联合主键)。未启用跟踪或不支持的 DDL、未知布局和不支持的数据会报错停止。
+- 单列和联合主键都支持整数、精确 DECIMAL 及受支持字符集的 CHAR/VARCHAR。
+- 未启用跟踪或不支持的 DDL、未知布局和不支持的数据会报错停止。
 - 每个来源独立维护连接和检查点，跨来源没有全局顺序。
 
 ## 文档

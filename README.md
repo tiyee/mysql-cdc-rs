@@ -20,6 +20,8 @@ mysql-cdc-rs ──────────> mysql-canal + mysql-replication
 | [pikachu](crates/pikachu/README.md) | `pikachu-cdc` | CLI product built on canal, with JSON Lines output |
 | [mysql-cdc-rs](crates/mysql-cdc/README.md) | Unified Rust library | Unified library entry point re-exporting both libraries |
 
+For example, when an order number changes, `mysql-replication` reads the row images from the binlog. `mysql-canal` uses the table schema to reconstruct the [complete composite key](#composite-primary-keys) and delivers the change after commit. `pikachu-cdc` prints it as JSON Lines. Rust applications can receive the same change through a `mysql_cdc_rs::canal` transaction handler.
+
 In 3.0, Rust callers matching every `PrimaryKey` variant must handle `Composite`. Single-column JSON and existing single-key checkpoints remain compatible. See the [API migration notes](docs/event-api.md#composite-keys-in-30).
 
 If your code names the `toml::de::Error` type wrapped by `canal::Error::Toml`, use `toml = "1"` in your `Cargo.toml`. Existing configuration files need no changes.
@@ -127,6 +129,52 @@ In MINIMAL mode, the notification identifies the record and fields recorded in t
 
 `pk` identifies the record and `changed` lists the recorded column names. `fields.before` contains the logged key; `fields.after` contains Bob and 21 with their column metadata. In FULL, `changed` also includes unchanged fields present in the complete image. See the [event guide](docs/events.md) for the full comparison.
 
+## Composite primary keys
+
+Suppose two tenants can use the same order number. Create the table before starting CDC and add `app.orders` to the source's table whitelist. Canal reads the key definition from MySQL automatically.
+
+```sql
+CREATE TABLE app.orders (
+  code VARCHAR(16) NOT NULL,
+  note INT,
+  tenant BIGINT UNSIGNED NOT NULL,
+  PRIMARY KEY (tenant, code)
+) ENGINE=InnoDB;
+```
+
+Once CDC is running, insert an order for tenant 100, change its order number and commit.
+
+```sql
+START TRANSACTION;
+INSERT INTO app.orders (tenant, code, note) VALUES (100, 'ABC1', 42);
+UPDATE app.orders SET code = 'ABC2' WHERE tenant = 100 AND code = 'ABC1';
+COMMIT;
+```
+
+For the UPDATE, if the MINIMAL after image records only `code`, Canal takes `tenant` from the before image. This excerpt from the UPDATE event shows both keys in **`PRIMARY KEY` declaration order**, even though `code` is the first column in the table.
+
+```json
+{
+  "pk": {
+    "type": "composite",
+    "value": [
+      {"name": "tenant", "type": "unsigned", "value": 100},
+      {"name": "code", "type": "text", "value": "ABC2"}
+    ]
+  },
+  "previous_pk": {
+    "type": "composite",
+    "value": [
+      {"name": "tenant", "type": "unsigned", "value": 100},
+      {"name": "code", "type": "text", "value": "ABC1"}
+    ]
+  },
+  "changed": ["code"]
+}
+```
+
+Use `previous_pk` to locate the old record and `pk` to store the new one. An update that changes only `note` omits `previous_pk`. In FULL mode, the same rule applies even though `changed` lists all columns. See [composite key semantics](docs/events.md#composite-primary-keys) for prefix indexes.
+
 ## Library example
 
 To integrate from local source, use the dependency below; replace `/path/to/mysql-cdc-rs` with your checkout path.
@@ -176,7 +224,8 @@ Compare the [MINIMAL JSON example](docs/events.md#minimal-json) and [FULL JSON e
 - Initial consumption starts at the current committed position without a full snapshot. Recovery uses historical schema from the checkpoint.
 - Complete transactions are delivered after COMMIT; rollback discards changes. Checkpoints are saved after every handler succeeds. Failures can cause replay, so handlers must be idempotent.
 - InnoDB applications can set, release and roll back to savepoints. MySQL normally removes reverted rows from the binlog before COMMIT. If the binlog contains an explicit `ROLLBACK TO` (for example, after a nontransactional write), CDC stops at that statement and retains the last acknowledged checkpoint.
-- Single-column and composite primary keys support integers, exact DECIMAL and CHAR/VARCHAR in supported character sets. Composite keys list named, typed values in PRIMARY KEY order. [JSON example](docs/events.md#composite-primary-keys) Untracked DDL, unknown layouts and unsupported data stop consumption with an error.
+- Single-column and composite primary keys support integers, exact DECIMAL and CHAR/VARCHAR in supported character sets.
+- Untracked DDL, unknown layouts and unsupported data stop consumption with an error.
 - Each source owns its connection and checkpoint; there is no global ordering across sources.
 
 ## Documentation
