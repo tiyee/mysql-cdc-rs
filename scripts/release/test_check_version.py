@@ -155,6 +155,16 @@ class ReleaseTagTests(unittest.TestCase):
 
 
 class ReleaseWorkflowTests(unittest.TestCase):
+    def test_published_release_tag_is_checked_before_ci(self):
+        workflow = Path(__file__).resolve().parents[2] / ".github/workflows/release.yml"
+        release = workflow.read_text(encoding="utf-8")
+        trigger = release.split("\non:\n", 1)[1].split("\n\n", 1)[0]
+        self.assertEqual(trigger, "  release:\n    types: [published]")
+        version, remaining = release.split("\n  version:\n", 1)[1].split("\n  ci:\n", 1)
+        self.assertIn("RELEASE_TAG: ${{ github.event.release.tag_name }}", version)
+        self.assertIn('run: python scripts/release/check_version.py --workspace Cargo.toml "$RELEASE_TAG"', version)
+        self.assertIn("needs: version", remaining.split("\n  publish:\n", 1)[0])
+
     def test_automatic_uploads_publish_libraries_then_cli_using_only_oidc(self):
         workflows = Path(__file__).resolve().parents[2] / ".github/workflows"
         uploads = []

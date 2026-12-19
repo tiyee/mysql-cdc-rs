@@ -78,7 +78,8 @@ cargo publish --locked --registry crates-io --package pikachu
 2. 执行 `cargo check --workspace --all-targets` 更新根目录 `Cargo.lock`，确认只改变预期的工作区版本，不无关升级依赖。运行下面的本地检查。
 3. 仅暂存本次项目文件，检查暂存内容后提交。保持工作区干净，再执行打包验证，以便包内 `.cargo_vcs_info.json` 对应实际发布提交。
 4. 检查四个包的内容，并从独立解包目录编译测试，确认 fixture 随包可用。将版本提交推送到主分支并等待完整 CI。确认每个 crate 的可信发布者配置，以及该版本尚未上传。
-5. 检查远端不存在同名标签，按清单版本创建新的附注标签并推送；发布工作流会在标签提交上重新执行完整 CI。
+5. 检查远端不存在同名标签，按清单版本创建新的附注标签并推送，确认标签指向预期提交。单独推送标签不会触发发布。
+6. 在 GitHub 的 **Releases** 页面选择该标签并发布 Release。发布工作流会在标签对应的提交上校验版本并重新执行完整 CI。
 
 本地检查按照[测试指南](testing.zh-CN.md#本地检查)执行；修改发布脚本时也运行该页的 Python 回归测试。
 
@@ -108,7 +109,9 @@ git push origin "refs/tags/$RELEASE_TAG:refs/tags/$RELEASE_TAG"
 git ls-remote origin "refs/tags/$RELEASE_TAG" "refs/tags/$RELEASE_TAG^{}"
 ```
 
-`release.yml` 只响应 `v*.*.*` tag 推送，按顺序执行：校验 tag → 在该 tag 提交上复用完整 CI → OIDC 认证 → 使用短期 token 发布 `mysql-replication` → 发布 `mysql-canal` → 发布 `mysql-cdc-rs` → 发布 `pikachu`。可信发布者未配置或不匹配、OIDC 认证失败、版本不匹配、任一矩阵失败或打包失败都会阻止发布。`v1.0.0-rc.1` 等预发布 tag 也必须与 Cargo 版本精确一致。
+`release.yml` 只响应 GitHub Release 的 [`published` 事件](https://docs.github.com/en/actions/reference/workflows-and-actions/events-that-trigger-workflows#release)，包括正式版和预发布版。保存草稿或编辑发布说明不会触发上传。工作流读取 `github.event.release.tag_name`，Release 标题不参与版本判断。
+
+标签必须为 `v<version>`。例如，发布 `v3.0.1` 时，标签对应提交中的四个包和根目录 `Cargo.lock` 必须已是 `3.0.1`，内部依赖必须精确锁定为 `=3.0.1`。预发布标签 `v3.0.1-rc.1` 同样要求版本为 `3.0.1-rc.1`。版本不匹配时，工作流在运行 CI 前停止，不会改写文件。完整 CI（含打包）通过后，工作流才执行 OIDC 认证并按依赖顺序上传四个包。
 
 发布成功后，使用方可添加：
 
@@ -127,6 +130,7 @@ mysql-cdc-rs = "3.0.0"
 | --- | --- |
 | 本地包验证通过 | 四个包的 dry-run 均成功，解包编译通过，内容及版本已检查 |
 | 标签推送成功 | 远端 `refs/tags/<tag>^{}` 解析到预期发布提交；附注标签本身的对象 ID 与提交 ID 不同 |
+| GitHub Release 已发布 | Releases 页面显示对应标签的正式版或预发布版，Actions 中出现对应的 Release 工作流运行记录 |
 | 完整 CI 通过 | 对应标签的版本校验、质量、Rust 矩阵、MySQL 矩阵、打包及汇总 job 均成功 |
 | crates.io 发布成功 | publish job 的四次上传成功，并逐一确认每个 crate 的对应版本可用 |
 
